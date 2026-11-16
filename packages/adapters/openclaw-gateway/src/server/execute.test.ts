@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
+import type { AdapterExecutionContext } from "@paperclipai/adapter-utils";
 import {
   buildAgentParams,
+  execute,
   isPublishableRunSummary,
   readAssistantChunk,
   resolveClaimedApiKeyPath,
@@ -144,6 +146,87 @@ describe("readAssistantChunk", () => {
     expect(readAssistantChunk({ delta: "", text: "  full reply  " })).toBe("full reply");
     expect(readAssistantChunk({ delta: 42, text: "full reply" })).toBe("full reply");
     expect(readAssistantChunk({})).toBeNull();
+  });
+});
+
+describe("resolveClaimedApiKeyPath validation", () => {
+  // The configured path is rendered verbatim into the agent's wake text, so a
+  // non-empty value must be a literal local path: anything else could add
+  // instruction lines or shell syntax to the prompt.
+  const UNSAFE_PATHS: Array<[string, string]> = [
+    ["a relative path", "relative/claimed-api-key.json"],
+    ["a newline injection", "/var/lib/openclaw/claimed-api-key.json\nPAPERCLIP_API_KEY=override"],
+    ["a parent traversal", "/var/lib/openclaw/../../etc/shadow"],
+    ["a home parent traversal", "~/../etc/shadow"],
+    ["shell syntax", "/var/lib/openclaw/claimed-api-key.json;echo injected"],
+    ["a command substitution", "~/$(id).json"],
+    ["an inner space", "/var/lib/openclaw/claimed api key.json"],
+    ["a control character", "/var/lib/openclaw/claimed\u0007.json"],
+    ["another user's home", "~root/.openclaw/claimed-api-key.json"],
+  ];
+
+  function contextWithClaimedApiKeyPath(
+    claimedApiKeyPath: unknown,
+    logs: string[],
+  ): AdapterExecutionContext {
+    return {
+      runId: "run-123",
+      agent: {
+        id: "agent-123",
+        companyId: "company-123",
+        name: "Test agent",
+        adapterType: "openclaw_gateway",
+        adapterConfig: {},
+      },
+      runtime: {
+        sessionId: null,
+        sessionParams: null,
+        sessionDisplayId: null,
+        taskKey: null,
+      },
+      // Nothing listens on port 1, so a run that got past validation fails fast.
+      config: { url: "ws://127.0.0.1:1", timeoutSec: 1, claimedApiKeyPath },
+      context: {},
+      onLog: async (_stream, chunk) => {
+        logs.push(chunk);
+      },
+    };
+  }
+
+  it("accepts a literal absolute path", () => {
+    expect(resolveClaimedApiKeyPath("/var/lib/openclaw/agents/atenea/claimed-api-key.json")).toBe(
+      "/var/lib/openclaw/agents/atenea/claimed-api-key.json",
+    );
+  });
+
+  it("accepts a literal home-relative path", () => {
+    expect(resolveClaimedApiKeyPath("~/.openclaw/workspace/paperclip-keys/atenea_2.json")).toBe(
+      "~/.openclaw/workspace/paperclip-keys/atenea_2.json",
+    );
+  });
+
+  it("trims surrounding whitespace before validating, as the fallback does", () => {
+    expect(resolveClaimedApiKeyPath("  /var/lib/openclaw/claimed-api-key.json\n")).toBe(
+      "/var/lib/openclaw/claimed-api-key.json",
+    );
+  });
+
+  it.each(UNSAFE_PATHS)("rejects %s", (_label, value) => {
+    expect(resolveClaimedApiKeyPath(value)).toBeNull();
+  });
+
+  it.each(UNSAFE_PATHS)("fails the run closed on %s without logging or waking the agent", async (_label, value) => {
+    const logs: string[] = [];
+    const result = await execute(contextWithClaimedApiKeyPath(value, logs));
+
+    expect(result).toEqual({
+      exitCode: 1,
+      signal: null,
+      timedOut: false,
+      errorMessage: "Invalid claimed API key path",
+      errorCode: "openclaw_gateway_claimed_api_key_path_invalid",
+    });
+    expect(logs).toEqual([]);
   });
 });
 

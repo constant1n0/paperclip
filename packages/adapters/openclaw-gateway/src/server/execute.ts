@@ -342,8 +342,27 @@ function resolvePaperclipApiUrlOverride(value: unknown): string | null {
 
 const DEFAULT_CLAIMED_API_KEY_PATH = "~/.openclaw/workspace/paperclip-claimed-api-key.json";
 
-export function resolveClaimedApiKeyPath(value: unknown): string {
-  return nonEmpty(value) ?? DEFAULT_CLAIMED_API_KEY_PATH;
+// An absolute (`/…`) or home-relative (`~/…`) path made only of literal
+// filename characters: no whitespace, control characters or shell syntax.
+const LITERAL_LOCAL_PATH_PATTERN = /^(?:\/|~\/)[A-Za-z0-9._/-]+$/;
+
+/**
+ * Resolves the claimed API key path rendered into the wake text. A missing,
+ * empty or non-string value falls back to the shared default. A configured
+ * value is stored configuration that reaches the agent's instructions
+ * verbatim, so it is accepted only as a literal local path without `..`
+ * segments; anything else returns null and the caller must fail closed.
+ */
+export function resolveClaimedApiKeyPath(value: unknown): string | null {
+  const configuredPath = nonEmpty(value);
+  if (configuredPath === null) return DEFAULT_CLAIMED_API_KEY_PATH;
+  if (
+    !LITERAL_LOCAL_PATH_PATTERN.test(configuredPath) ||
+    configuredPath.split("/").some((segment) => segment === "..")
+  ) {
+    return null;
+  }
+  return configuredPath;
 }
 
 function buildPaperclipEnvForWake(ctx: AdapterExecutionContext, wakePayload: WakePayload): Record<string, string> {
@@ -1163,6 +1182,17 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const deviceFamily = nonEmpty(ctx.config.deviceFamily);
   const disableDeviceAuth = parseBoolean(ctx.config.disableDeviceAuth, false);
 
+  const claimedApiKeyPath = resolveClaimedApiKeyPath(ctx.config.claimedApiKeyPath);
+  if (claimedApiKeyPath === null) {
+    return {
+      exitCode: 1,
+      signal: null,
+      timedOut: false,
+      errorMessage: "Invalid claimed API key path",
+      errorCode: "openclaw_gateway_claimed_api_key_path_invalid",
+    };
+  }
+
   const wakePayload = buildWakePayload(ctx);
   const paperclipEnv = buildPaperclipEnvForWake(ctx, wakePayload);
   // No heartbeat prompt template is sent over the gateway, so the wake prompt
@@ -1184,7 +1214,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     structuredWakeJson
       ? joinWakePayloadSections(structuredWakePrompt, structuredWakeJson)
       : structuredWakePrompt,
-    resolveClaimedApiKeyPath(ctx.config.claimedApiKeyPath),
+    claimedApiKeyPath,
     taskContextNote || undefined,
   );
 

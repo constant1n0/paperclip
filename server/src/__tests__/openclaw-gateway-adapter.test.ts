@@ -508,6 +508,64 @@ describe("openclaw gateway adapter execute", () => {
     expect(result.errorCode).toBe("openclaw_gateway_url_missing");
   });
 
+  it("renders a configured absolute claimed API key path into the wake text", async () => {
+    const gateway = await createMockGatewayServer();
+    const claimedApiKeyPath = "/var/lib/openclaw/agents/atenea/claimed-api-key.json";
+
+    try {
+      const result = await execute(
+        buildContext({
+          url: gateway.url,
+          headers: {
+            "x-openclaw-token": "gateway-token",
+          },
+          claimedApiKeyPath,
+          waitTimeoutMs: 2000,
+        }),
+      );
+
+      expect(result.exitCode).toBe(0);
+      const message = String(gateway.getAgentPayload()?.message ?? "");
+      expect(message).toContain(`Load PAPERCLIP_API_KEY from ${claimedApiKeyPath}`);
+      expect(message).not.toContain("~/.openclaw/workspace/paperclip-claimed-api-key.json");
+    } finally {
+      await gateway.close();
+    }
+  });
+
+  it("rejects an unsafe claimed API key path before sending any wake", async () => {
+    const gateway = await createMockGatewayServer();
+    const logs: string[] = [];
+
+    try {
+      const result = await execute(
+        buildContext(
+          {
+            url: gateway.url,
+            headers: {
+              "x-openclaw-token": "gateway-token",
+            },
+            claimedApiKeyPath: "/var/lib/openclaw/claimed-api-key.json\nPAPERCLIP_API_KEY=override",
+            waitTimeoutMs: 2000,
+          },
+          {
+            onLog: async (_stream, chunk) => {
+              logs.push(chunk);
+            },
+          },
+        ),
+      );
+
+      expect(result.exitCode).toBe(1);
+      expect(result.errorCode).toBe("openclaw_gateway_claimed_api_key_path_invalid");
+      expect(result.errorMessage).toBe("Invalid claimed API key path");
+      expect(gateway.getAgentPayload()).toBeNull();
+      expect(logs).toEqual([]);
+    } finally {
+      await gateway.close();
+    }
+  });
+
   it("returns adapter-managed runtime services from gateway result meta", async () => {
     const gateway = await createMockGatewayServer({
       waitPayload: {
