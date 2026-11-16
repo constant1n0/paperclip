@@ -371,9 +371,9 @@ RUN --mount=type=bind,from=runner-artifacts,target=/runner-artifacts \
 FROM base AS production
 ARG USER_UID=1000
 ARG USER_GID=1000
-# Refreshes the tool layer below when it changes (CI stamps an ISO week, so
-# the @latest CLI tools advance weekly). Without it the cached layer would
-# freeze the tools until an unrelated cache bust.
+# Refreshes the tool layer below when it changes (CI stamps an ISO week).
+# In this fork the CLI versions are pinned, so the epoch only forces a
+# rebuild of the same versions.
 ARG CLI_TOOLS_CACHE_EPOCH=""
 WORKDIR /app
 # Tool and OS layer BEFORE the app copy: it references nothing from /app, and

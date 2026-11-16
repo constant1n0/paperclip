@@ -36,7 +36,7 @@ Request behavior fields:
 - waitTimeoutMs (number, optional): agent.wait timeout override (default timeoutSec * 1000)
 - autoPairOnFirstConnect (boolean, optional): on first "pairing required", attempt device.pair.list/device.pair.approve via shared auth, then retry once (default true)
 - paperclipApiUrl (string, optional): absolute Paperclip base URL advertised in wake text
-- claimedApiKeyPath (string, optional): path to the claimed API key JSON file read by the agent at wake time (default ~/.openclaw/workspace/paperclip-claimed-api-key.json)
+- claimedApiKeyPath (string, optional): path to the claimed API key JSON file read by the agent at wake time (default ~/.openclaw/workspace/paperclip-claimed-api-key.json). Must be a literal absolute (/...) or home-relative (~/...) path using only letters, digits, '.', '_', '-' and '/', with no '..' segment; any other non-empty value fails the run with openclaw_gateway_claimed_api_key_path_invalid
 
 Session routing fields:
 - sessionKeyStrategy (string, optional): issue (default), fixed, or run
