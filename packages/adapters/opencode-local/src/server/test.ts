@@ -214,6 +214,12 @@ export async function testEnvironment(
       });
     }
     const runtimeEnv = normalizeEnv(ensurePathInEnv({ ...process.env, ...preparedRuntimeConfig.env }));
+    // Probe spawns (`opencode models`, `opencode run`) get the adapter-built env
+    // plus PATH, as a real run does: runChildProcess adds the host context and
+    // the "opencode" provider keys. runtimeEnv, which carries the server env,
+    // only serves command resolution.
+    const probeEnv: Record<string, string> = { ...preparedRuntimeConfig.env };
+    if (runtimeEnv.PATH) probeEnv.PATH = runtimeEnv.PATH;
 
     const cwdInvalid = checks.some((check) => check.code === "opencode_cwd_invalid");
     if (cwdInvalid) {
@@ -289,7 +295,7 @@ export async function testEnvironment(
       modelValidationPassed = true;
     } else if (canRunProbe && configuredModel) {
       try {
-        const discovered = await discoverOpenCodeModels({ command, cwd, env: runtimeEnv });
+        const discovered = await discoverOpenCodeModels({ command, cwd, env: probeEnv });
         if (discovered.length > 0) {
           checks.push({
             code: "opencode_models_discovered",
@@ -325,7 +331,7 @@ export async function testEnvironment(
       }
     } else if (!targetIsRemote && canRunProbe && !configuredModel) {
       try {
-        const discovered = await discoverOpenCodeModels({ command, cwd, env: runtimeEnv });
+        const discovered = await discoverOpenCodeModels({ command, cwd, env: probeEnv });
         if (discovered.length > 0) {
           checks.push({
             code: "opencode_models_discovered",
@@ -363,7 +369,7 @@ export async function testEnvironment(
           model: configuredModel,
           command,
           cwd,
-          env: runtimeEnv,
+          env: probeEnv,
         });
         checks.push({
           code: "opencode_model_configured",
@@ -410,8 +416,9 @@ export async function testEnvironment(
           command,
           args,
           {
+            inheritedEnvProfile: "opencode",
             cwd: runtimeCwd,
-            env: runtimeEnv,
+            env: probeEnv,
             timeoutSec: helloProbeTimeoutSec,
             graceSec: 5,
             stdin: "Respond with hello.",

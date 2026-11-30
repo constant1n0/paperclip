@@ -1185,6 +1185,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         let qualified = false;
         try {
           const version = await runAdapterExecutionTargetProcess(`${runId}-observability-version`, executionTarget, command, ["--version"], {
+            inheritedEnvProfile: "codex",
             cwd, env: runtimeEnv, timeoutSec: 5, graceSec: 1, onLog: async () => {},
           });
           qualified = version.exitCode === 0 && /^codex-cli 0\.170\.0\s*$/.test(version.stdout.trim());
@@ -1483,6 +1484,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         });
         try {
           const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
+            inheritedEnvProfile: "codex",
             onProcessStopped: providerStop.beginInvocation(),
             cwd,
             env,

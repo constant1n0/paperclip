@@ -3,7 +3,6 @@ import os from "node:os";
 import type { AdapterModel } from "@paperclipai/adapter-utils";
 import {
   asString,
-  ensurePathInEnv,
   runChildProcess,
 } from "@paperclipai/adapter-utils/server-utils";
 import { isValidOpenCodeModelId } from "../index.js";
@@ -159,21 +158,19 @@ export async function discoverOpenCodeModels(
     // /etc/passwd entry (e.g. `docker run --user 1234` with a minimal
     // image). Fall back to process.env.HOME.
   }
-  // Prevent OpenCode from writing an opencode.json into the working directory.
-  // Apply Google alias independently to host and explicit envs before merging so
-  // an explicit blank GOOGLE_GENERATIVE_AI_API_KEY cannot be repopulated by an
-  // ambient host GEMINI_API_KEY, while an explicit GEMINI_API_KEY still overrides
-  // an ambient host GOOGLE_GENERATIVE_AI_API_KEY.
-  const aliasedHostEnv = applyOpenCodeProviderEnvAliases(normalizeEnv(process.env));
-  const aliasedExplicitEnv = applyOpenCodeProviderEnvAliases(env);
-  const runtimeEnv = normalizeEnv(
-    ensurePathInEnv({
-      ...aliasedHostEnv,
-      ...aliasedExplicitEnv,
-      ...(resolvedHome ? { HOME: resolvedHome } : {}),
-      OPENCODE_DISABLE_PROJECT_CONFIG: "true",
-    }),
-  );
+  // Alias only the Google provider credentials from the host, separately
+  // from explicit values. This preserves an explicit blank Google key and
+  // lets an explicit Gemini key override the host Google key.
+  const aliasedHostGoogleEnv = applyOpenCodeProviderEnvAliases(normalizeEnv({
+    GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+    GOOGLE_GENERATIVE_AI_API_KEY: process.env.GOOGLE_GENERATIVE_AI_API_KEY,
+  }));
+  const spawnEnv = {
+    ...aliasedHostGoogleEnv,
+    ...applyOpenCodeProviderEnvAliases(env),
+    ...(resolvedHome ? { HOME: resolvedHome } : {}),
+    OPENCODE_DISABLE_PROJECT_CONFIG: "true",
+  };
 
   const maxAttempts = MODELS_DISCOVERY_RETRY_DELAYS_MS.length + 1;
   let lastError: Error | undefined;
@@ -184,8 +181,9 @@ export async function discoverOpenCodeModels(
       command,
       ["models", ...(input.refresh ? ["--refresh"] : [])],
       {
+        inheritedEnvProfile: "opencode",
         cwd,
-        env: runtimeEnv,
+        env: spawnEnv,
         timeoutSec: MODELS_DISCOVERY_TIMEOUT_MS / 1000,
         graceSec: 3,
         onLog: async () => {},
