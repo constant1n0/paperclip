@@ -1040,6 +1040,15 @@ type RecoveryIssue = Omit<typeof issues.$inferSelect, "description">;
 
 const { description: _unusedIssueDescription, ...recoveryIssueFields } = getTableColumns(issues);
 
+/** A recovery pass isolates each item: an item that throws is logged with its
+ * ids and the items after it still run. Once the whole pass has run, this
+ * rethrows what failed, so the pass still fails and its queue retries it on its
+ * own schedule: one failure as itself, several together. */
+function rethrowRecoveryItemFailures(failures: unknown[], items: string) {
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, `${failures.length} ${items} failed in one recovery pass`);
+}
+
 /** Why the stranded sweep could not queue a successor. A spent budget and a
  * refused continuation both end automatic recovery for that run, so the sweep
  * escalates the task once instead of trying again on every pass. */
@@ -3798,7 +3807,12 @@ export function recoveryService(
       skipped: 0,
       issueIds: [] as string[],
     };
+    const failures: unknown[] = [];
     for (const { action, issue } of rows) {
+      // One action that throws (for example a dependency wait that would close
+      // a blocking cycle) is logged and the other actions are still reconciled.
+      // The body keeps its upstream indentation to keep this patch small.
+      try {
       // Only the board's stop confirmation, or the resource's own release, settles this request:
       // the reserved resource stays reserved however the task ends.
       if (action.cause === OWNER_UNPROVABLE_CAUSE) {
@@ -3953,9 +3967,17 @@ export function recoveryService(
       // Legacy takeover actions remain readable and resolvable, but recovery no
       // longer schedules another agent-owned wake for them.
       result.skipped += 1;
+      } catch (err) {
+        failures.push(err);
+        logger.error(
+          { err, actionId: action.id, actionCause: action.cause, issueId: issue.id, companyId: issue.companyId },
+          "recovery action reconciliation failed; the other actions still run and the pass then reports the failure",
+        );
+      }
     }
     // A child or blocker stalled on a board-owned action: tell whoever waits on it, once per stall.
     const stalls = await wakeWaitersOfStalledIssues(db, deps.enqueueWakeup as BlockerStallWakeup, { companyId: opts?.companyId });
+    rethrowRecoveryItemFailures(failures, "recovery actions");
     // A failed delivery is reported so the recovery worker retries this pass.
     // The earliest owed wake of a moved legacy subtask is a deadline of this pass too.
     const retryAts = [stalls.retryAt, rehome?.nextWakeRetryAt, releasedWriter?.nextWakeRetryAt, sourceBlockRetryAt].filter((at): at is number => typeof at === "number");
@@ -5008,7 +5030,12 @@ export function recoveryService(
       }
     }
 
+    const failures: unknown[] = [];
     for (const issue of candidates) {
+      // One issue that throws (for example a dependency wait that would close a
+      // blocking cycle) is logged and the other issues are still recovered.
+      // The body keeps its upstream indentation to keep this patch small.
+      try {
       if (handledIssueIds.has(issue.id)) continue;
       if (issue.originKind === "chat_channel") {
         if (opts?.skipExternalConversationSettlement) {
@@ -6268,6 +6295,13 @@ export function recoveryService(
       } else {
         result.skipped += 1;
       }
+      } catch (err) {
+        failures.push(err);
+        logger.error(
+          { err, issueId: issue.id, issueIdentifier: issue.identifier, issueStatus: issue.status, companyId: issue.companyId },
+          "stranded issue recovery failed; the other issues still run and the pass then reports the failure",
+        );
+      }
     }
 
     if (!opts?.skipRelatedRecovery) {
@@ -6282,6 +6316,7 @@ export function recoveryService(
       result.skipped += activeRecovery.skipped;
       result.issueIds.push(...activeRecovery.issueIds);
     }
+    rethrowRecoveryItemFailures(failures, "stranded issues");
     result.issueIds = [...new Set(result.issueIds)];
 
     return result;
