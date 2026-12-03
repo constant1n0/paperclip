@@ -105,11 +105,18 @@ export function readStartupSecretEnv(name: StartupSecretEnvName): string | undef
 }
 
 /**
- * Reads a startup secret from an environment a caller passed in: the snapshot
- * when that environment is `process.env`, the object itself otherwise.
+ * Reads a startup secret from an environment a caller passed in. For
+ * `process.env` this is `readStartupSecretEnv`. Another object keeps its own
+ * non-empty value. Without one, the value captured at startup applies, so a
+ * copy or a filtered version of `process.env` still gets the server's key and
+ * never falls back to a key file or creates a new key. While the capture is
+ * off, the object is read as it is.
  */
 export function readStartupSecretEnvFrom(env: StartupSecretEnv, name: StartupSecretEnvName): string | undefined {
-  return env === process.env ? readStartupSecretEnv(name) : env[name];
+  if (env === process.env) return readStartupSecretEnv(name);
+  const own = env[name];
+  if (own !== undefined && own.trim().length > 0) return own;
+  return capturedValues()?.[name] ?? own;
 }
 
 /**

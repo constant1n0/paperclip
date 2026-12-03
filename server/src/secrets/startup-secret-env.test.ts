@@ -206,6 +206,30 @@ describe("startup secret env capture", () => {
     expect(derived === expectedInstanceSecret(explicitKey, "fake-purpose")).toBe(true);
   });
 
+  it("gives a copied or filtered environment the captured master key, never a key file or a new key", () => {
+    const masterKey = randomBytes(32);
+    process.env[MASTER_KEY_NAME] = masterKey.toString("base64");
+    captureStartupSecretEnv();
+    const expected = expectedInstanceSecret(masterKey, "fake-purpose");
+
+    const fromCopy = deriveLocalEncryptedInstanceSecret("fake-purpose", { ...process.env });
+    const fromFiltered = deriveLocalEncryptedInstanceSecret("fake-purpose", { PAPERCLIP_SECRETS_MASTER_KEY_FILE: masterKeyFile });
+    const fromEmpty = deriveLocalEncryptedInstanceSecret("fake-purpose", { [MASTER_KEY_NAME]: "" });
+
+    expect([fromCopy, fromFiltered, fromEmpty].map((derived) => derived === expected)).toEqual([true, true, true]);
+    expect(existsSync(masterKeyFile)).toBe(false);
+  });
+
+  it("reads a copied or filtered environment as before while the capture is off", () => {
+    const masterKey = randomBytes(32);
+    process.env[MASTER_KEY_NAME] = masterKey.toString("base64");
+
+    expect(deriveLocalEncryptedInstanceSecret("fake-purpose", { ...process.env }) === expectedInstanceSecret(masterKey, "fake-purpose")).toBe(true);
+    expect(() => deriveLocalEncryptedInstanceSecret("fake-purpose", { PAPERCLIP_SECRETS_MASTER_KEY_FILE: masterKeyFile }, { allowCreate: false }))
+      .toThrow(`Secrets master key file is missing: ${masterKeyFile}`);
+    expect(existsSync(masterKeyFile)).toBe(false);
+  });
+
   it("signs and verifies decisions with the captured signing secret after it left process.env", () => {
     const signingSecret = randomBytes(24).toString("hex");
     process.env[SIGNING_SECRET_NAME] = signingSecret;

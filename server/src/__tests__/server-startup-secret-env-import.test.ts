@@ -23,6 +23,15 @@ const MANAGED_ENV_NAMES = [
   "PAPERCLIP_MANAGED_CONFIG",
   "PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN",
   "DATABASE_URL",
+  // Written by the worktree startup path in config.ts.
+  "PAPERCLIP_IN_WORKTREE",
+  "PAPERCLIP_AGENT_JWT_SECRET",
+  "PAPERCLIP_TOOL_ACTION_SIGNING_SECRET",
+  "BETTER_AUTH_SECRET",
+  "PAPERCLIP_CONTEXT",
+  "PAPERCLIP_WORKTREE_NAME",
+  "PAPERCLIP_DB_BACKUP_ENABLED",
+  "PORT",
 ] as const;
 const PRESENCE_PROGRAM = `process.stdout.write(JSON.stringify(${JSON.stringify(SECRET_NAMES)}.map((name) => name in process.env)));`;
 const STATE_KEY = Symbol.for("paperclip.startupSecretEnv");
@@ -146,6 +155,36 @@ describe("server entry import", () => {
     expect(await childSeesSecretNames()).toEqual([true, true]);
     const { isStartupSecretEnvCaptured } = await import("../secrets/startup-secret-env.js");
     expect(isStartupSecretEnvCaptured()).toBe(false);
+  }, 180_000);
+
+  it("keeps both names out of process.env on the worktree startup path, which runs after the .env capture", async () => {
+    // A `<root>/.paperclip/` instance marked seed-empty: config.ts loads its .env, captures, then applies the
+    // worktree's saved keys and repairs the worktree env. Those steps write other names; none may bring these back.
+    const worktreeDir = path.join(root, "worktree", ".paperclip");
+    mkdirSync(worktreeDir, { recursive: true });
+    writeFileSync(path.join(worktreeDir, "seed-empty"), "");
+    const toolActionSecret = randomBytes(24).toString("hex");
+    const signingSecret = randomBytes(24).toString("hex");
+    writeFileSync(path.join(worktreeDir, ".env"), [
+      "PAPERCLIP_IN_WORKTREE=true",
+      `PAPERCLIP_AGENT_JWT_SECRET=${randomBytes(24).toString("hex")}`,
+      `PAPERCLIP_TOOL_ACTION_SIGNING_SECRET=${toolActionSecret}`,
+      `${MASTER_KEY_NAME}=${randomBytes(32).toString("base64")}`,
+      `${SIGNING_SECRET_NAME}=${signingSecret}`,
+      "",
+    ].join("\n"), { mode: 0o600 });
+    process.env.PAPERCLIP_CONFIG = path.join(worktreeDir, "config.json");
+    process.env.PAPERCLIP_IN_WORKTREE = "true";
+    delete process.env.PAPERCLIP_TOOL_ACTION_SIGNING_SECRET;
+
+    await import("../index.js");
+
+    expect(process.env.PAPERCLIP_TOOL_ACTION_SIGNING_SECRET === toolActionSecret).toBe(true);
+    expect(SECRET_NAMES.map((name) => name in process.env)).toEqual([false, false]);
+    expect(await childSeesSecretNames()).toEqual([false, false]);
+    const { signDecisionSpec } = await import("../services/decision-signing.js");
+    const expectedSignature = createHmac("sha256", signingSecret).update('decision-spec-v1:{"decision":"approve"}').digest("hex");
+    expect(signDecisionSpec({ decision: "approve" })).toBe(`decision-spec-v1.${expectedSignature}`);
   }, 180_000);
 
   it("validates the managed cloud bootstrap with the captured master key", async () => {
