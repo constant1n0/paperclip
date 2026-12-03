@@ -263,6 +263,8 @@ a refusal should leave the current deployment serving.
 
 The server captures `PAPERCLIP_SECRETS_MASTER_KEY` and `PAPERCLIP_DECISION_SIGNING_SECRET` when it starts, before any other server module loads, and again right after it reads the instance `.env` file. It removes both from its environment, so child processes do not inherit them: git, provisioning shells, adapter probes, npm, and the helper processes listed below. The precedence is the same as before: the process environment, then the instance `.env`, then the key file. To change either value, restart the server. Only the server process does this. The CLI and the maintenance entries (agent files, ephemeral migration, native harness prestage, online workspace migration) keep both variables in their environment.
 
+Two limits remain. First, removing a variable does not remove it from `/proc/<pid>/environ`: the kernel keeps the process's initial environment, so another process running as the same user can still read values passed through the process environment unless the server process is non-dumpable. A value read only from the instance `.env` file never reaches that block. Second, under the tsx development entry (`node --import tsx src/index.ts`, used by `pnpm dev`), tsx starts its esbuild helper before the capture runs, so that one child keeps both values. The bundled runtime entry (`server/dist-runtime/index.mjs`) that the image runs is not affected.
+
 ## Agent Runtime (Injected into agent processes)
 
 These are set automatically by the server when invoking agents:
