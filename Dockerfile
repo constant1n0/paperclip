@@ -381,9 +381,9 @@ WORKDIR /app
 # (the single most expensive layer: four CLI toolchains + apt, per arch) can
 # never hit the layer cache and rebuilds on every build.
 # Agent CLI versions pinned to the ones shipped in the official
-# ghcr.io/paperclipai/paperclip:2026.1106.0 image, so this build is reproducible.
+# ghcr.io/paperclipai/paperclip:2026.1202.0 image, so this build is reproducible.
 RUN echo "cli-tools-epoch: ${CLI_TOOLS_CACHE_EPOCH}" \
-  && npm install --global --omit=dev @anthropic-ai/claude-code@2.1.318 @openai/codex@0.166.0 opencode-ai@1.19.5 @google/gemini-cli@0.67.0 @moonshot-ai/kimi-code@2.5.1 \
+  && npm install --global --omit=dev @anthropic-ai/claude-code@2.1.333 @openai/codex@0.172.0 opencode-ai@1.19.6 @google/gemini-cli@0.71.1 @moonshot-ai/kimi-code@2.8.1 \
   && apt-get update \
   && apt-get install -y --no-install-recommends openssh-client jq \
   && rm -rf /var/lib/apt/lists/* \
