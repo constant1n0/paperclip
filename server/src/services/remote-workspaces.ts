@@ -22,6 +22,7 @@ import {
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { getStorageService, type StorageService } from "../storage/index.js";
 import { loadConfig } from "../config.js";
+import { readStartupSecretEnv, STARTUP_SECRET_ENV } from "../secrets/startup-secret-env.js";
 import { conflict, forbidden, HttpError, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { createGitRemoteAuthProvider } from "./git-credentials.js";
@@ -153,7 +154,7 @@ export function assertEphemeralNativeRuntime(native: boolean, ssh?: {
 function configuredRemoteWorkspacePersistence(storage?: StorageService) {
   const config = loadConfig();
   const databaseUrl = config.databaseUrl?.trim();
-  const keyFilePath = process.env.PAPERCLIP_SECRETS_MASTER_KEY?.trim() ? null : config.secretsMasterKeyFilePath;
+  const keyFilePath = readStartupSecretEnv(STARTUP_SECRET_ENV.SECRETS_MASTER_KEY)?.trim() ? null : config.secretsMasterKeyFilePath;
   if ((storage?.provider ?? config.storageProvider) !== "s3" || !databaseUrl || !/^postgres(?:ql)?:\/\//.test(databaseUrl)
     || (keyFilePath !== null && !existsSync(keyFilePath))) {
     return null;

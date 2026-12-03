@@ -1,3 +1,6 @@
+// Keep this the first import: it removes the two startup secrets from
+// process.env before any other module loads (secrets/startup-secret-env-guard.ts).
+import "./secrets/startup-secret-env-guard.js";
 import { tailscaleNetworks } from "./services/connectors/tailscale/network.js";
 import { agentSetupProgressService } from "./services/agent-setup-progress.js";
 import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
@@ -146,6 +149,7 @@ import { installRunIntakeStallWatch, stopRunIntakeStallWatch } from "./services/
 import { drainHttpRequestWork } from "./middleware/idle-admission.js";
 import { initializeCloudRuntimeConfig } from "./services/cloud-runtime-config.js";
 import { loadCloudBootstrapConfig, loadConfig, type Config } from "./config.js";
+import { readStartupSecretEnv, STARTUP_SECRET_ENV, withStartupSecretEnv } from "./secrets/startup-secret-env.js";
 import { logger } from "./middleware/logger.js";
 import { startEventLoopStallMonitor } from "./event-loop-stall-monitor.js";
 import { setStartupQueuedRunPassPending, setStartupRecoveryPhase } from "./startup-recovery-state.js";
@@ -342,7 +346,7 @@ async function startServerWithDatabaseTeardown(
   await sentryReady;
   const startupConfig = isCloudManagedInstance() ? loadCloudBootstrapConfig() : loadConfig();
   if ("deploymentMode" in startupConfig) {
-    assertEphemeralServerConfig(startupConfig);
+    assertEphemeralServerConfig(startupConfig, withStartupSecretEnv(process.env));
     ensureDecisionSigningSecret();
     initializeRuntimeConfigConsumers(startupConfig);
   }
@@ -778,7 +782,7 @@ async function startServerWithDatabaseTeardown(
   
   await initializeCloudRuntimeConfig(db as any);
   let config = "deploymentMode" in startupConfig ? startupConfig : loadConfig();
-  const deploymentListenUrl = assertEphemeralServerConfig(config);
+  const deploymentListenUrl = assertEphemeralServerConfig(config, withStartupSecretEnv(process.env));
   const runnerStateClaim = await claimVolumeFreeControllerState(deploymentListenUrl !== null);
   if (runnerStateClaim === "unclaimed") {
     logger.warn("Volume-free server found runner controller state it did not write; the data eligibility gate decides whether it blocks startup");
@@ -1694,7 +1698,7 @@ async function startServerWithDatabaseTeardown(
         storage: storageService,
         terminalDelayMs: config.gitRestorePointTerminalDelayDays * 24 * 60 * 60 * 1000,
         idleMs: config.gitRestorePointIdleDays > 0 ? config.gitRestorePointIdleDays * 24 * 60 * 60 * 1000 : null,
-        keyDurable: config.storageProvider !== "s3" || Boolean(process.env.PAPERCLIP_SECRETS_MASTER_KEY?.trim()),
+        keyDurable: config.storageProvider !== "s3" || Boolean(readStartupSecretEnv(STARTUP_SECRET_ENV.SECRETS_MASTER_KEY)?.trim()),
       } : undefined,
       taskDirectoryRetention: config.taskDirectoryRetentionEnabled ? {
         dryRun: config.taskDirectoryRetentionDryRun,

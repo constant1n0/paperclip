@@ -12,6 +12,7 @@ import { resolvePaperclipEnvPath } from "./paths.js";
 import { maybeRepairLegacyWorktreeConfigAndEnvFiles } from "./worktree-config.js";
 import { shouldLoadWorkingDirectoryEnv } from "./env-file-policy.js";
 import { applyEmptyWorktreeSigningSecrets } from "./dev-runner-worktree.js";
+import { presentStartupSecretEnvNames, recaptureStartupSecretEnv, withStartupSecretEnv } from "./secrets/startup-secret-env.js";
 import {
   AUTH_BASE_URL_MODES,
   BIND_MODES,
@@ -35,6 +36,7 @@ import {
 import { loadStorageConfig, type StorageConfig } from "./storage/config.js";
 
 if (!isCloudManagedInstance()) {
+  const startupSecretsBeforeEnvFiles = presentStartupSecretEnvNames();
   const PAPERCLIP_ENV_FILE_PATH = resolvePaperclipEnvPath();
   if (existsSync(PAPERCLIP_ENV_FILE_PATH)) {
     loadDotenv({ path: PAPERCLIP_ENV_FILE_PATH, override: false, quiet: true });
@@ -51,6 +53,11 @@ if (!isCloudManagedInstance()) {
   })) {
     loadDotenv({ path: CWD_ENV_PATH, override: false, quiet: true });
   }
+  // The .env files above can put PAPERCLIP_SECRETS_MASTER_KEY or
+  // PAPERCLIP_DECISION_SIGNING_SECRET back into process.env. In the server,
+  // capture the ones they added now, so no child process spawned later
+  // inherits them (see secrets/startup-secret-env.ts). Other entries keep them.
+  recaptureStartupSecretEnv(startupSecretsBeforeEnvFiles);
 
   if (basename(dirname(PAPERCLIP_ENV_FILE_PATH)) === ".paperclip") {
     applyEmptyWorktreeSigningSecrets(dirname(dirname(PAPERCLIP_ENV_FILE_PATH)));
@@ -178,7 +185,7 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     storageS3Bucket: process.env.PAPERCLIP_STORAGE_S3_BUCKET
       ?? (configFile?.explicitStorageS3Bucket ? fileConfig?.storage.s3.bucket : undefined),
     databaseUrl: process.env.DATABASE_URL ?? fileDbUrl,
-  }, process.env);
+  }, withStartupSecretEnv(process.env));
   const feedbackExportBackendUrl =
     process.env.PAPERCLIP_FEEDBACK_EXPORT_BACKEND_URL?.trim() ||
     process.env.PAPERCLIP_TELEMETRY_BACKEND_URL?.trim() ||
@@ -465,6 +472,6 @@ export function loadCloudBootstrapConfig(): CloudBootstrapConfig {
     try { parsed = new URL(value); } catch { throw new Error(`Cloud bootstrap ${name} must use PostgreSQL`); }
     if (!["postgres:", "postgresql:"].includes(parsed.protocol)) throw new Error(`Cloud bootstrap ${name} must use PostgreSQL`);
   }
-  validateManagedCloudBootstrapPrerequisites({ databaseUrl: url }, process.env);
+  validateManagedCloudBootstrapPrerequisites({ databaseUrl: url }, withStartupSecretEnv(process.env));
   return { databaseMode: "postgres", databaseUrl: url, databaseMigrationUrl: migrationUrl };
 }

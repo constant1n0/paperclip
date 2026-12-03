@@ -11,6 +11,7 @@ import type {
 } from "./types.js";
 import { badRequest } from "../errors.js";
 import { SecretProviderClientError } from "./types.js";
+import { readStartupSecretEnv, readStartupSecretEnvFrom, STARTUP_SECRET_ENV } from "./startup-secret-env.js";
 
 interface LocalEncryptedMaterial extends StoredSecretVersionMaterial {
   scheme: "local_encrypted_v1";
@@ -56,7 +57,7 @@ export function isValidLocalEncryptedMasterKey(raw: string): boolean {
 }
 
 function loadOrCreateMasterKey(allowCreate = true, env: LocalEncryptedKeyEnv = process.env, options:{readOnly?:boolean}={}): Buffer {
-  const envKeyRaw = env.PAPERCLIP_SECRETS_MASTER_KEY;
+  const envKeyRaw = readStartupSecretEnvFrom(env, STARTUP_SECRET_ENV.SECRETS_MASTER_KEY);
   if (envKeyRaw && envKeyRaw.trim().length > 0) {
     const fromEnv = decodeMasterKey(envKeyRaw);
     if (!fromEnv) {
@@ -133,7 +134,7 @@ function prepareManagedVersion(value: string): PreparedSecretVersion {
 }
 
 async function inspectLocalEncryptedHealth(): Promise<SecretProviderHealthCheck> {
-  const envKeyRaw = process.env.PAPERCLIP_SECRETS_MASTER_KEY;
+  const envKeyRaw = readStartupSecretEnv(STARTUP_SECRET_ENV.SECRETS_MASTER_KEY);
   if (envKeyRaw && envKeyRaw.trim().length > 0) {
     if (!decodeMasterKey(envKeyRaw)) {
       return {

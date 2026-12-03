@@ -9,6 +9,7 @@ import type { CloudControlClaims } from "./cloud-runtime-identity.js";
 import { cloudTenantPrimaryCompanyId, getCloudStackContext } from "./cloud-instance.js";
 import { resolveDecisionSigningSecret } from "./decision-signing.js";
 import { assertEphemeralServerConfig, ephemeralServerEnabled, readEphemeralServerDataEligibility } from "./ephemeral-server-contract.js";
+import { withStartupSecretEnv } from "../secrets/startup-secret-env.js";
 
 const configurationBlockers: Array<[RegExp, string]> = [
   [/shared S3 storage, durable agent files and shared UI assets/, "volume_free_storage_flags_required"],
@@ -25,8 +26,9 @@ function volumeFreeConfigurationBlocker(): { blocker: string | null; decisionSig
     return { blocker: "volume_free_decision_key_required" };
   }
   try {
-    assertEphemeralServerConfig(loadConfig(), { ...process.env, PAPERCLIP_EPHEMERAL_SERVER: "true",
-      PAPERCLIP_DECISION_SIGNING_SECRET: decisionSigningSecret }, { allowMissingListener: true });
+    // The server moved the master key out of process.env at startup; the view still answers it.
+    assertEphemeralServerConfig(loadConfig(), withStartupSecretEnv({ ...process.env, PAPERCLIP_EPHEMERAL_SERVER: "true",
+      PAPERCLIP_DECISION_SIGNING_SECRET: decisionSigningSecret }), { allowMissingListener: true });
   } catch (error) {
     const message = error instanceof Error ? error.message : "";
     return { blocker: configurationBlockers.find(([pattern]) => pattern.test(message))?.[1] ?? "volume_free_configuration_required" };

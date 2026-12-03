@@ -1,7 +1,13 @@
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import fs from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
+import { createLocalEncryptedCipher, deriveLocalEncryptedInstanceSecret } from "../secrets/local-encrypted-provider.js";
+import { captureStartupSecretEnv } from "../secrets/startup-secret-env.js";
 
 const mocks = vi.hoisted(() => ({ close: vi.fn(async () => {}), prestage: vi.fn(), controllers: vi.fn(), key: vi.fn(async () => {}), obligations: vi.fn(async () => false) }));
 vi.mock("@paperclipai/db", () => ({ createDb: () => ({}), closeRegisteredClients: mocks.close }));
@@ -131,4 +137,66 @@ it("copies only settled controllers when the explicit mode is selected", async (
   expect(mocks.obligations).not.toHaveBeenCalled();
   expect(success).toHaveBeenCalledWith(JSON.stringify({ schema: "paperclip.native-controller-prestage.v1", counts, enrollmentReady: false }));
   expect(mocks.close).toHaveBeenCalled();
+});
+
+describe("prestage key initialization", () => {
+  const startupSecretState = Symbol.for("paperclip.startupSecretEnv");
+  let root: string;
+  let keyFile: string;
+  let initializeKey: typeof import("./native-harness-prestage-runtime.js").initializeNativeHarnessPrestageKey;
+
+  beforeEach(async () => {
+    root = await fs.mkdtemp(join(tmpdir(), "prestage-key-"));
+    keyFile = join(root, "master.key");
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "");
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", "");
+    vi.stubEnv("PAPERCLIP_DECISION_SIGNING_SECRET", "");
+    // The command tests above mock this call; exercise the real runtime here.
+    const runtime = await vi.importActual<typeof import("./native-harness-prestage-runtime.js")>("./native-harness-prestage-runtime.js");
+    initializeKey = runtime.initializeNativeHarnessPrestageKey;
+  });
+
+  afterEach(async () => {
+    delete (globalThis as Record<symbol, unknown>)[startupSecretState];
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it("uses the captured startup key when the key file is absent", async () => {
+    const key = randomBytes(32).toString("base64");
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", key);
+    captureStartupSecretEnv();
+
+    await initializeKey(keyFile);
+
+    expect("PAPERCLIP_SECRETS_MASTER_KEY" in process.env).toBe(false);
+    expect(deriveLocalEncryptedInstanceSecret("fake-purpose", process.env)
+      === deriveLocalEncryptedInstanceSecret("fake-purpose", { PAPERCLIP_SECRETS_MASTER_KEY: key })).toBe(true);
+    await expect(fs.stat(keyFile)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("keeps the file-backed key usable without exporting it after startup capture", async () => {
+    await fs.writeFile(keyFile, randomBytes(32).toString("hex"), { mode: 0o600 });
+    captureStartupSecretEnv();
+
+    await initializeKey(keyFile);
+
+    expect("PAPERCLIP_SECRETS_MASTER_KEY" in process.env).toBe(false);
+    await fs.unlink(keyFile);
+    const prepared = createLocalEncryptedCipher("write").encrypt("saved harness key");
+    expect(createLocalEncryptedCipher("read").decrypt(prepared)).toBe("saved harness key");
+    await expect(fs.stat(keyFile)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("keeps the standalone prestage key usable after its file is removed", async () => {
+    const key = randomBytes(32).toString("hex");
+    await fs.writeFile(keyFile, key, { mode: 0o600 });
+
+    await initializeKey(keyFile);
+
+    await fs.unlink(keyFile);
+    const prepared = createLocalEncryptedCipher("write").encrypt("saved harness key");
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "");
+    await fs.writeFile(keyFile, key, { mode: 0o600 });
+    expect(createLocalEncryptedCipher("read").decrypt(prepared)).toBe("saved harness key");
+  });
 });

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
 import { prepareOnlineEphemeralEnrollment, readOnlineEphemeralEnrollmentEligibility } from "./ephemeral-enrollment.js";
+import { captureStartupSecretEnv } from "../secrets/startup-secret-env.js";
 
 const owners = vi.hoisted(() => ({ eligibility: vi.fn(), key: vi.fn(), audit: vi.fn() }));
 vi.mock("./ephemeral-server-contract.js", async original => ({
@@ -45,6 +46,17 @@ it("exports the original key only after owner eligibility, config validation and
   expect(owners.audit).toHaveBeenCalledOnce();
   expect(JSON.stringify(owners.audit.mock.calls)).not.toContain(key);
   expect(process.env.PAPERCLIP_EPHEMERAL_SERVER).toBe("false");
+});
+
+it("validates the master key the server captured at startup, after it left process.env", async () => {
+  captureStartupSecretEnv();
+  try {
+    expect("PAPERCLIP_SECRETS_MASTER_KEY" in process.env).toBe(false);
+    await expect(readOnlineEphemeralEnrollmentEligibility(db)).resolves.toEqual({ eligible: true, blockers: [], ephemeralServer: false });
+    await expect(prepareOnlineEphemeralEnrollment(db, attempt, control)).resolves.toMatchObject({ attemptId: attempt, decisionSigningSecret: key });
+  } finally {
+    delete (globalThis as Record<symbol, unknown>)[Symbol.for("paperclip.startupSecretEnv")];
+  }
 });
 
 it("does not read or export the key while a local obligation remains", async () => {
