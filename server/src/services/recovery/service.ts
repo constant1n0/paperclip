@@ -126,6 +126,7 @@ import {
 import { visibleIssueCondition } from "../issue-visibility.js";
 import { forbidden, notFound } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
+import { isTransientDbConnectionError } from "../../database-retry.js";
 import { proveRunProcessGone } from "../run-process-owner.js";
 import { LEGACY_HOST_FALLBACK_EVENT } from "../native-runtime/native-restart-recovery.js";
 import { redactSensitiveText } from "../../redaction.js";
@@ -1041,12 +1042,14 @@ type RecoveryIssue = Omit<typeof issues.$inferSelect, "description">;
 const { description: _unusedIssueDescription, ...recoveryIssueFields } = getTableColumns(issues);
 
 /** A recovery pass isolates each item: an item that throws is logged with its
- * ids and the items after it still run. Once the whole pass has run, this
- * rethrows what failed, so the pass still fails and its queue retries it on its
- * own schedule: one failure as itself, several together. */
-function rethrowRecoveryItemFailures(failures: unknown[], items: string) {
+ * ids and the items after it still run. The pass then ends with everything that
+ * failed in it, so it still fails and its queue retries it on its own schedule:
+ * one failure as itself, several together. A lost database connection (timed
+ * out, closed, or a pool that ended) would fail every item after it too, so it
+ * ends the pass at once, as it did before items were isolated. */
+function throwRecoveryPassFailures(failures: unknown[], pass: string): never {
   if (failures.length === 1) throw failures[0];
-  if (failures.length > 1) throw new AggregateError(failures, `${failures.length} ${items} failed in one recovery pass`);
+  throw new AggregateError(failures, `${failures.length} failures in one ${pass} pass`);
 }
 
 /** Why the stranded sweep could not queue a successor. A spent budget and a
@@ -3808,6 +3811,7 @@ export function recoveryService(
       issueIds: [] as string[],
     };
     const failures: unknown[] = [];
+    const endPass = (err: unknown) => throwRecoveryPassFailures([...failures, err], "recovery action");
     for (const { action, issue } of rows) {
       // One action that throws (for example a dependency wait that would close
       // a blocking cycle) is logged and the other actions are still reconciled.
@@ -3968,6 +3972,7 @@ export function recoveryService(
       // longer schedules another agent-owned wake for them.
       result.skipped += 1;
       } catch (err) {
+        if (isTransientDbConnectionError(err)) endPass(err);
         failures.push(err);
         logger.error(
           { err, actionId: action.id, actionCause: action.cause, issueId: issue.id, companyId: issue.companyId },
@@ -3976,8 +3981,10 @@ export function recoveryService(
       }
     }
     // A child or blocker stalled on a board-owned action: tell whoever waits on it, once per stall.
-    const stalls = await wakeWaitersOfStalledIssues(db, deps.enqueueWakeup as BlockerStallWakeup, { companyId: opts?.companyId });
-    rethrowRecoveryItemFailures(failures, "recovery actions");
+    // If this throws, the pass reports it together with the action failures above.
+    const stalls = await wakeWaitersOfStalledIssues(db, deps.enqueueWakeup as BlockerStallWakeup, { companyId: opts?.companyId })
+      .catch(endPass);
+    if (failures.length > 0) throwRecoveryPassFailures(failures, "recovery action");
     // A failed delivery is reported so the recovery worker retries this pass.
     // The earliest owed wake of a moved legacy subtask is a deadline of this pass too.
     const retryAts = [stalls.retryAt, rehome?.nextWakeRetryAt, releasedWriter?.nextWakeRetryAt, sourceBlockRetryAt].filter((at): at is number => typeof at === "number");
@@ -5031,6 +5038,7 @@ export function recoveryService(
     }
 
     const failures: unknown[] = [];
+    const endPass = (err: unknown) => throwRecoveryPassFailures([...failures, err], "stranded issue");
     for (const issue of candidates) {
       // One issue that throws (for example a dependency wait that would close a
       // blocking cycle) is logged and the other issues are still recovered.
@@ -6296,6 +6304,7 @@ export function recoveryService(
         result.skipped += 1;
       }
       } catch (err) {
+        if (isTransientDbConnectionError(err)) endPass(err);
         failures.push(err);
         logger.error(
           { err, issueId: issue.id, issueIdentifier: issue.identifier, issueStatus: issue.status, companyId: issue.companyId },
@@ -6304,19 +6313,20 @@ export function recoveryService(
       }
     }
 
+    // If the related recovery throws, the pass reports it together with the issue failures above.
     if (!opts?.skipRelatedRecovery) {
-      const orphanBlockerRecovery = await reconcileUnassignedBlockingIssues(opts);
+      const orphanBlockerRecovery = await reconcileUnassignedBlockingIssues(opts).catch(endPass);
       result.orphanBlockersAssigned = orphanBlockerRecovery.assigned;
       result.skipped += orphanBlockerRecovery.skipped;
       result.issueIds.push(...orphanBlockerRecovery.issueIds);
 
-      const activeRecovery = await reconcileActiveRecoveryActions(opts);
+      const activeRecovery = await reconcileActiveRecoveryActions(opts).catch(endPass);
       result.continuationRequeued += activeRecovery.requeued;
       result.escalated += activeRecovery.escalated;
       result.skipped += activeRecovery.skipped;
       result.issueIds.push(...activeRecovery.issueIds);
     }
-    rethrowRecoveryItemFailures(failures, "stranded issues");
+    if (failures.length > 0) throwRecoveryPassFailures(failures, "stranded issue");
     result.issueIds = [...new Set(result.issueIds)];
 
     return result;
