@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -210,6 +210,49 @@ describe("bundleRuntime", () => {
     await bundleRuntime({ entry: path.join(root, "server", "dist", "index.js"), outdir });
     const { stdout } = await execFileAsync("grep", ["-rl", "resolved from the package", outdir], { encoding: "utf8" }).catch(() => ({ stdout: "" }));
     expect(stdout.trim()).toBe("");
+  });
+
+  it("runs the preload module before the server entry and its shared chunks, and only in the server entry", async () => {
+    const dist = path.join(root, "server", "dist");
+    // Like the startup secret guard: the preload calls a side-effect-free leaf that the server and a
+    // maintenance entry also import, so the leaf lands in a chunk shared with them.
+    write(path.join(dist, "probe-leaf.js"), "export function clearProbe() { delete process.env.BUNDLE_PRELOAD_PROBE; }\n");
+    write(path.join(dist, "preload.js"), "import { clearProbe } from \"./probe-leaf.js\";\nclearProbe();\n");
+    // Imported statically by the entry and by a dynamic import, so it lands in a shared chunk that the
+    // server module loads before its own body.
+    write(path.join(dist, "probe-dep.js"), "export const sawProbe = \"BUNDLE_PRELOAD_PROBE\" in process.env;\n");
+    write(path.join(dist, "order-late.js"), "export { sawProbe } from \"./probe-dep.js\";\n");
+    write(path.join(dist, "order-entry.js"), [
+      "import { pathToFileURL } from \"node:url\";",
+      "import { clearProbe } from \"./probe-leaf.js\";",
+      "import { sawProbe } from \"./probe-dep.js\";",
+      "const late = await import(\"./order-late.js\");",
+      "if (pathToFileURL(process.argv[1]).href === import.meta.url) {",
+      "  console.log(JSON.stringify({ sawProbe, lateSawProbe: late.sawProbe, leaf: typeof clearProbe }));",
+      "}",
+      "",
+    ].join("\n"));
+    const maintenanceEntry = path.join(dist, "order-maintenance.js");
+    write(maintenanceEntry, [
+      "import { clearProbe } from \"./probe-leaf.js\";",
+      "import { sawProbe } from \"./probe-dep.js\";",
+      "console.log(JSON.stringify({ sawProbe, leaf: typeof clearProbe }));",
+      "",
+    ].join("\n"));
+    const outdir = path.join(root, "server", "dist-runtime");
+    const summary = await bundleRuntime({
+      entry: path.join(dist, "order-entry.js"), outdir, maintenanceEntry, preload: path.join(dist, "preload.js"),
+    });
+
+    const generated = readFileSync(summary.outfile, "utf8");
+    const dynamicImports = [...generated.matchAll(/await import\("([^"]+)"\)/g)].map((match) => match[1]);
+    expect(dynamicImports).toHaveLength(2);
+    expect(dynamicImports[1]).toBe("./server.mjs");
+    const env = { ...process.env, BUNDLE_PRELOAD_PROBE: "1" };
+    const server = await execFileAsync(process.execPath, [summary.outfile], { cwd: path.join(root, "server"), env, timeout: 30_000 });
+    expect(JSON.parse(server.stdout)).toEqual({ sawProbe: false, lateSawProbe: false, leaf: "function" });
+    const maintenance = await execFileAsync(process.execPath, [path.join(outdir, "agent-files.mjs")], { env, timeout: 30_000 });
+    expect(JSON.parse(maintenance.stdout)).toEqual({ sawProbe: true, leaf: "function" });
   });
 });
 

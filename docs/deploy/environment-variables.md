@@ -261,6 +261,8 @@ a refusal should leave the current deployment serving.
 | `PAPERCLIP_SECRETS_MASTER_KEY_FILE` | `~/.paperclip/.../secrets/master.key` | Path to key file |
 | `PAPERCLIP_SECRETS_STRICT_MODE` | `false` | Require secret refs for sensitive env vars |
 
+The server captures `PAPERCLIP_SECRETS_MASTER_KEY` and `PAPERCLIP_DECISION_SIGNING_SECRET` when it starts, before any other server module loads, and again right after it reads the instance `.env` file. It removes both from its environment, so child processes do not inherit them: git, provisioning shells, adapter probes, npm, and the helper processes listed below. The precedence is the same as before: the process environment, then the instance `.env`, then the key file. To change either value, restart the server. Only the server process does this. The CLI and the maintenance entries (agent files, ephemeral migration, native harness prestage, online workspace migration) keep both variables in their environment.
+
 ## Agent Runtime (Injected into agent processes)
 
 These are set automatically by the server when invoking agents:

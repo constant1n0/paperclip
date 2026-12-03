@@ -16,13 +16,13 @@ export function preserveModuleLocation(source, file) {
     .replace(/\bimport\.meta\.filename\b/g, JSON.stringify(file));
 }
 
-function runtimeEntry(entry) {
+function runtimeEntry(entry, preload) {
   return {
     name: "runtime-entry",
     setup(builder) {
       builder.onResolve({ filter: /^paperclip-runtime-entry$/ }, () => ({ path: "paperclip-runtime-entry", namespace: "runtime-entry" }));
       builder.onLoad({ filter: /.*/, namespace: "runtime-entry" }, () => ({
-        contents: `process.argv[1] = ${JSON.stringify(entry)};\nawait import(${JSON.stringify(entry)});\n`,
+        contents: `process.argv[1] = ${JSON.stringify(entry)};\n${preload ? `await import(${JSON.stringify(preload)});\n` : ""}await import(${JSON.stringify(entry)});\n`,
         loader: "js",
         resolveDir: dirname(entry),
       }));
@@ -71,9 +71,12 @@ function externalizeThirdParty(isBundled, runtimeDir) {
   };
 }
 
-/** @param {{ entry: string, outdir: string, maintenanceEntry?: string, ephemeralMigrationEntry?: string,
+/** `preload` runs before the server module and all of its chunks: with code splitting, the shared chunks load
+ * before any code in the entry module itself, so nothing inside the server can run first. Only the server entry
+ * (index.mjs) runs it; the maintenance entries do not.
+ * @param {{ entry: string, outdir: string, preload?: string, maintenanceEntry?: string, ephemeralMigrationEntry?: string,
  * nativeHarnessPrestageEntry?: string, onlineWorkspaceMigrationEntry?: string, isBundled?: (specifier: string) => boolean }} options */
-export async function bundleRuntime({ entry, outdir, maintenanceEntry, ephemeralMigrationEntry, nativeHarnessPrestageEntry, onlineWorkspaceMigrationEntry, isBundled = (specifier) => specifier.startsWith("@paperclipai/") }) {
+export async function bundleRuntime({ entry, outdir, preload, maintenanceEntry, ephemeralMigrationEntry, nativeHarnessPrestageEntry, onlineWorkspaceMigrationEntry, isBundled = (specifier) => specifier.startsWith("@paperclipai/") }) {
   await rm(outdir, { recursive: true, force: true });
   const result = await build({
     entryPoints: { index: "paperclip-runtime-entry", server: entry, ...(maintenanceEntry ? { "agent-files": maintenanceEntry } : {}),
@@ -94,7 +97,7 @@ export async function bundleRuntime({ entry, outdir, maintenanceEntry, ephemeral
     sourcemap: "linked",
     metafile: true,
     logLevel: "error",
-    plugins: [runtimeEntry(entry), keepModuleLocations, externalizeThirdParty(isBundled, dirname(entry))],
+    plugins: [runtimeEntry(entry, preload), keepModuleLocations, externalizeThirdParty(isBundled, dirname(entry))],
   });
   const outputs = Object.keys(result.metafile.outputs).filter((file) => file.endsWith(".mjs"));
   return {
@@ -108,6 +111,8 @@ export async function bundleRuntime({ entry, outdir, maintenanceEntry, ephemeral
 async function main() {
   const started = performance.now();
   const summary = await bundleRuntime({ entry: join(serverDir, "dist", "index.js"), outdir: join(serverDir, "dist-runtime"),
+    // Removes the startup secrets from process.env before any server module can spawn a child.
+    preload: join(serverDir, "dist", "secrets", "startup-secret-env-guard.js"),
     maintenanceEntry: join(serverDir, "dist", "maintenance", "agent-files.js"),
     ephemeralMigrationEntry: join(serverDir, "dist", "maintenance", "ephemeral-migration.js"),
     nativeHarnessPrestageEntry: join(serverDir, "dist", "maintenance", "native-harness-prestage.js"),
