@@ -1,12 +1,18 @@
 import fs from "node:fs/promises";
 import { isValidLocalEncryptedMasterKey } from "../secrets/local-encrypted-provider.js";
-import { readStartupSecretEnvFrom, recaptureStartupSecretEnv, STARTUP_SECRET_ENV } from "../secrets/startup-secret-env.js";
+import { isStartupSecretEnvCaptured, readStartupSecretEnvFrom, recaptureStartupSecretEnv, STARTUP_SECRET_ENV } from "../secrets/startup-secret-env.js";
 
 export async function initializeNativeHarnessPrestageKey(keyFilePath: string, env: NodeJS.ProcessEnv = process.env) {
   const path = env.PAPERCLIP_SECRETS_MASTER_KEY_FILE?.trim() || keyFilePath;
   const key = readStartupSecretEnvFrom(env, STARTUP_SECRET_ENV.SECRETS_MASTER_KEY)?.trim() || await fs.readFile(path, "utf8");
   if (!isValidLocalEncryptedMasterKey(key)) throw new Error("native_harness_prestage_key_invalid");
   env.PAPERCLIP_SECRETS_MASTER_KEY_FILE = path;
+  if (env !== process.env && isStartupSecretEnvCaptured()) {
+    // Where the server captured its startup secrets, a passed object keeps the key readable but not enumerable,
+    // so a child spawned with that object, or a copy of it, does not inherit the key.
+    Object.defineProperty(env, STARTUP_SECRET_ENV.SECRETS_MASTER_KEY, { value: key, enumerable: false, writable: true, configurable: true });
+    return;
+  }
   env.PAPERCLIP_SECRETS_MASTER_KEY = key;
   // Where the server captured its startup secrets, the key moves into that snapshot, out of reach of children.
   if (env === process.env) recaptureStartupSecretEnv();

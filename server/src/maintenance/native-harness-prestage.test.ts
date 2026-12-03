@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { build } from "esbuild";
 import { createLocalEncryptedCipher, deriveLocalEncryptedInstanceSecret } from "../secrets/local-encrypted-provider.js";
 import { captureStartupSecretEnv } from "../secrets/startup-secret-env.js";
@@ -185,6 +186,35 @@ describe("prestage key initialization", () => {
     const prepared = createLocalEncryptedCipher("write").encrypt("saved harness key");
     expect(createLocalEncryptedCipher("read").decrypt(prepared)).toBe("saved harness key");
     await expect(fs.stat(keyFile)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it.each(["captured", "file"] as const)("keeps a %s key readable on a passed env but hidden from children", async (source) => {
+    const env: NodeJS.ProcessEnv = {};
+    const key = randomBytes(32).toString(source === "captured" ? "base64" : "hex");
+    if (source === "captured") {
+      vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", key);
+    } else {
+      env.PAPERCLIP_SECRETS_MASTER_KEY_FILE = keyFile;
+      await fs.writeFile(keyFile, key, { mode: 0o600 });
+    }
+    captureStartupSecretEnv();
+
+    await initializeKey(keyFile, env);
+
+    expect(Object.keys(env)).toEqual(["PAPERCLIP_SECRETS_MASTER_KEY_FILE"]);
+    expect(JSON.stringify(env).includes(key)).toBe(false);
+    const runChild = promisify(execFile);
+    for (const childEnv of [env, { ...env }]) {
+      const { stdout, stderr } = await runChild(process.execPath,
+        ["-e", "process.stdout.write(String('PAPERCLIP_SECRETS_MASTER_KEY' in process.env))"],
+        { env: childEnv, encoding: "utf8", timeout: 5000 });
+      expect(stdout).toBe("false");
+      expect(stderr).toBe("");
+    }
+    expect(env.PAPERCLIP_SECRETS_MASTER_KEY === key).toBe(true);
+    expect(deriveLocalEncryptedInstanceSecret("fake-purpose", env)
+      === deriveLocalEncryptedInstanceSecret("fake-purpose", { PAPERCLIP_SECRETS_MASTER_KEY: key })).toBe(true);
+    expect(Boolean(process.env.PAPERCLIP_SECRETS_MASTER_KEY)).toBe(false);
   });
 
   it("keeps the standalone prestage key usable after its file is removed", async () => {

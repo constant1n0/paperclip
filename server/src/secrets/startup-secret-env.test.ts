@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createDecipheriv, createHmac, hkdfSync, randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -12,8 +12,10 @@ import {
   isStartupSecretEnvCaptured,
   presentStartupSecretEnvNames,
   readStartupSecretEnv,
+  readStartupSecretEnvFrom,
   recaptureStartupSecretEnv,
   withStartupSecretEnv,
+  type StartupSecretEnv,
 } from "./startup-secret-env.js";
 
 // Every value in this file is a fake generated per test. Assertions only
@@ -227,6 +229,74 @@ describe("startup secret env capture", () => {
     expect(deriveLocalEncryptedInstanceSecret("fake-purpose", { ...process.env }) === expectedInstanceSecret(masterKey, "fake-purpose")).toBe(true);
     expect(() => deriveLocalEncryptedInstanceSecret("fake-purpose", { PAPERCLIP_SECRETS_MASTER_KEY_FILE: masterKeyFile }, { allowCreate: false }))
       .toThrow(`Secrets master key file is missing: ${masterKeyFile}`);
+    expect(existsSync(masterKeyFile)).toBe(false);
+  });
+
+  // Objects a caller may pass as an environment, including malformed ones. Values are fakes.
+  const passedEnvs: Record<string, () => StartupSecretEnv> = {
+    missing: () => ({}),
+    undefinedValue: () => ({ [MASTER_KEY_NAME]: undefined }),
+    empty: () => ({ [MASTER_KEY_NAME]: "" }),
+    blank: () => ({ [MASTER_KEY_NAME]: "   " }),
+    explicit: () => ({ [MASTER_KEY_NAME]: "fake-explicit-key" }),
+    nullValue: () => ({ [MASTER_KEY_NAME]: null }) as unknown as StartupSecretEnv,
+    numberValue: () => ({ [MASTER_KEY_NAME]: 0 }) as unknown as StartupSecretEnv,
+    inheritsProcessEnv: () => Object.create(process.env) as StartupSecretEnv,
+    nullPrototype: () => Object.create(null) as StartupSecretEnv,
+    proxy: () => new Proxy({}, { get: () => undefined }) as StartupSecretEnv,
+  };
+
+  it("reads any passed object exactly as before while the capture is off, null and numbers included", () => {
+    process.env[MASTER_KEY_NAME] = randomBytes(32).toString("base64");
+
+    for (const [label, make] of Object.entries(passedEnvs)) {
+      const env = make();
+      expect({ label, same: Object.is(readStartupSecretEnvFrom(env, MASTER_KEY_NAME), env[MASTER_KEY_NAME]) }).toEqual({ label, same: true });
+    }
+  });
+
+  it("under capture, gives the captured key to every passed object without a usable own value, and the view agrees", () => {
+    const masterKey = randomBytes(32).toString("base64");
+    process.env[MASTER_KEY_NAME] = masterKey;
+    captureStartupSecretEnv();
+
+    for (const [label, make] of Object.entries(passedEnvs)) {
+      const expected = label === "explicit" ? "fake-explicit-key" : masterKey;
+      const read = readStartupSecretEnvFrom(make(), MASTER_KEY_NAME);
+      const viewed = withStartupSecretEnv(make())[MASTER_KEY_NAME];
+      expect({ label, read: read === expected, viewed: viewed === expected }).toEqual({ label, read: true, viewed: true });
+    }
+  });
+
+  it("refuses, rather than guess, a passed object that names a different key file while the server's key is captured", () => {
+    const masterKey = randomBytes(32);
+    const otherKey = randomBytes(32);
+    const otherKeyFile = path.join(tempHome, "other.key");
+    const otherEnv: StartupSecretEnv = { PAPERCLIP_SECRETS_MASTER_KEY_FILE: otherKeyFile };
+    const refusal = "This environment names its own PAPERCLIP_SECRETS_MASTER_KEY_FILE, but the server's PAPERCLIP_SECRETS_MASTER_KEY was captured at startup";
+
+    // With no key captured (a server that uses its key file), the object keeps reading its own file.
+    captureStartupSecretEnv();
+    writeFileSync(otherKeyFile, otherKey.toString("base64"), { mode: 0o600 });
+    expect(deriveLocalEncryptedInstanceSecret("fake-purpose", otherEnv) === expectedInstanceSecret(otherKey, "fake-purpose")).toBe(true);
+    rmSync(otherKeyFile);
+
+    delete (globalThis as Record<symbol, unknown>)[STATE_KEY];
+    process.env[MASTER_KEY_NAME] = masterKey.toString("base64");
+    captureStartupSecretEnv();
+
+    // Neither the server's key nor a new key in the other file: a visible error.
+    expect(() => deriveLocalEncryptedInstanceSecret("fake-purpose", otherEnv)).toThrow(refusal);
+    expect(existsSync(otherKeyFile)).toBe(false);
+    writeFileSync(otherKeyFile, otherKey.toString("base64"), { mode: 0o600 });
+    expect(() => deriveLocalEncryptedInstanceSecret("fake-purpose", otherEnv)).toThrow(refusal);
+    expect(withStartupSecretEnv(otherEnv)[MASTER_KEY_NAME]).toBeUndefined();
+    expect(withStartupSecretEnv(otherEnv)[SIGNING_SECRET_NAME]).toBeUndefined();
+
+    // The server's own key file, as written, and copies of process.env get the captured key.
+    const fromSameFile = deriveLocalEncryptedInstanceSecret("fake-purpose", { PAPERCLIP_SECRETS_MASTER_KEY_FILE: ` ${masterKeyFile} ` });
+    const fromCopy = deriveLocalEncryptedInstanceSecret("fake-purpose", { ...process.env });
+    expect([fromSameFile, fromCopy].map((derived) => derived === expectedInstanceSecret(masterKey, "fake-purpose"))).toEqual([true, true]);
     expect(existsSync(masterKeyFile)).toBe(false);
   });
 

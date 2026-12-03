@@ -21,8 +21,10 @@ export const STARTUP_SECRET_ENV = {
 
 export type StartupSecretEnvName = (typeof STARTUP_SECRET_ENV)[keyof typeof STARTUP_SECRET_ENV];
 
-/** An environment-shaped object that may hold the startup secrets. */
-export type StartupSecretEnv = Partial<Record<StartupSecretEnvName, string | undefined>>;
+const MASTER_KEY_FILE_ENV = "PAPERCLIP_SECRETS_MASTER_KEY_FILE";
+
+/** An environment-shaped object that may hold the startup secrets, and the master key file it names. */
+export type StartupSecretEnv = Partial<Record<StartupSecretEnvName | typeof MASTER_KEY_FILE_ENV, string | undefined>>;
 
 type CapturedValues = Partial<Record<StartupSecretEnvName, string>>;
 
@@ -104,35 +106,71 @@ export function readStartupSecretEnv(name: StartupSecretEnvName): string | undef
   return capturedValues()?.[name] ?? process.env[name];
 }
 
+function isUsableValue(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+/**
+ * The captured value that applies to an object a caller passed in, or
+ * undefined when the object keeps its own reading: the capture is off,
+ * nothing was captured for the name, or the object holds a usable value of
+ * its own (a non-empty string). Anything else (missing, empty, blank, null, a
+ * number) counts as unset.
+ *
+ * An object that names a master key file other than the server's (compared as
+ * written, trimmed) while the server's key was captured is refused: applying
+ * the server's key would ignore the file the object asks for, and reading that
+ * file could create a second key next to the server's.
+ */
+function capturedValueFor(env: StartupSecretEnv, name: StartupSecretEnvName): string | undefined {
+  const value = capturedValues()?.[name];
+  if (value === undefined || isUsableValue(env[name])) return undefined;
+  if (name === STARTUP_SECRET_ENV.SECRETS_MASTER_KEY) {
+    const ownKeyFile = env[MASTER_KEY_FILE_ENV];
+    const serverKeyFile = process.env[MASTER_KEY_FILE_ENV];
+    if (isUsableValue(ownKeyFile) && ownKeyFile.trim() !== (isUsableValue(serverKeyFile) ? serverKeyFile.trim() : undefined)) {
+      throw new Error(
+        `This environment names its own ${MASTER_KEY_FILE_ENV}, but the server's ${name} was captured at startup; pass the key itself or the server's key file`,
+      );
+    }
+  }
+  return value;
+}
+
 /**
  * Reads a startup secret from an environment a caller passed in. For
  * `process.env` this is `readStartupSecretEnv`. Another object keeps its own
- * non-empty value. Without one, the value captured at startup applies, so a
- * copy or a filtered version of `process.env` still gets the server's key and
- * never falls back to a key file or creates a new key. While the capture is
- * off, the object is read as it is.
+ * usable value. Without one, the value captured at startup applies, so a copy
+ * or a filtered version of `process.env` still gets the server's key and never
+ * falls back to a key file or creates a new key (see `capturedValueFor` for
+ * an object that names another key file). While the capture is off, the
+ * object is read exactly as it is.
  */
 export function readStartupSecretEnvFrom(env: StartupSecretEnv, name: StartupSecretEnvName): string | undefined {
   if (env === process.env) return readStartupSecretEnv(name);
-  const own = env[name];
-  if (own !== undefined && own.trim().length > 0) return own;
-  return capturedValues()?.[name] ?? own;
+  return capturedValueFor(env, name) ?? env[name];
 }
 
 /**
  * For validators that take a whole environment object. Returns `env` itself
  * while the capture is off. Otherwise returns a copy that also answers the
- * captured names the object does not set. Those properties are not
- * enumerable, so spreading, serializing or spawning a child with the copy does
- * not carry them.
+ * captured names the object does not hold a usable value for, by the same rule
+ * as `readStartupSecretEnvFrom`. Those properties are not enumerable, so
+ * spreading, serializing or spawning a child with the copy does not carry them.
+ * An object that names another master key file gets no captured key, so the
+ * validator sees it without one.
  */
 export function withStartupSecretEnv<T extends StartupSecretEnv>(env: T): T {
-  const captured = capturedValues();
-  if (!captured) return env;
+  if (!isStartupSecretEnvCaptured()) return env;
   const view = { ...env };
   for (const name of STARTUP_SECRET_ENV_NAMES) {
-    const value = captured[name];
-    if (value === undefined || view[name] !== undefined) continue;
+    let value: string | undefined;
+    try {
+      value = capturedValueFor(env, name);
+    } catch {
+      continue;
+    }
+    if (value === undefined) continue;
     Object.defineProperty(view, name, { value, enumerable: false, writable: true, configurable: true });
   }
   return view;
