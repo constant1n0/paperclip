@@ -380,10 +380,10 @@ WORKDIR /app
 # the app copy changes on every commit — ordered the other way around, this
 # (the single most expensive layer: four CLI toolchains + apt, per arch) can
 # never hit the layer cache and rebuilds on every build.
-# Agent CLI versions pinned to the ones shipped in the official
-# ghcr.io/paperclipai/paperclip:2026.1202.0 image, so this build is reproducible.
+# Agent CLI pins mirror the official v2026.1214.0 image [por verificar]:
+# V2 compares `npm ls -g` against ghcr.io/paperclipai/paperclip:2026.1214.0.
 RUN echo "cli-tools-epoch: ${CLI_TOOLS_CACHE_EPOCH}" \
-  && npm install --global --omit=dev @anthropic-ai/claude-code@2.1.333 @openai/codex@0.172.0 opencode-ai@1.19.6 @google/gemini-cli@0.71.1 @moonshot-ai/kimi-code@2.8.1 \
+  && npm install --global --omit=dev @anthropic-ai/claude-code@2.1.346 @openai/codex@0.177.4 opencode-ai@1.19.6 @google/gemini-cli@0.73.0 @moonshot-ai/kimi-code@2.10.0 \
   && apt-get update \
   && apt-get install -y --no-install-recommends openssh-client jq \
   && rm -rf /var/lib/apt/lists/* \
