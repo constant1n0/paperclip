@@ -3813,8 +3813,7 @@ export function recoveryService(
     const failures: unknown[] = [];
     const endPass = (err: unknown) => throwRecoveryPassFailures([...failures, err], "recovery action");
     for (const { action, issue } of rows) {
-      // One action that throws (for example a dependency wait that would close
-      // a blocking cycle) is logged and the other actions are still reconciled.
+      // An unhandled action failure is logged and the other actions are still reconciled.
       // The body keeps its upstream indentation to keep this patch small.
       try {
       // Only the board's stop confirmation, or the resource's own release, settles this request:
@@ -3902,6 +3901,8 @@ export function recoveryService(
               ],
             });
           } catch (err) {
+            // The outer catch stops the pass on database connection loss.
+            if (isTransientDbConnectionError(err)) throw err;
             logger.warn(
               { err, issueId: issue.id, actionId: action.id },
               "recovery: cannot block source on its children, skipping",

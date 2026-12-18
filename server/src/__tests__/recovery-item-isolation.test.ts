@@ -6,6 +6,7 @@ import {
 } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 import * as issuesModule from "../services/issues.js";
+import * as recoveryActionsModule from "../services/issue-recovery-actions.js";
 import * as blockerStallWakeups from "../services/recovery/blocker-stall-wakeups.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -41,15 +42,12 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} }).returning();
     return agent.id;
   }
-  /** A blocked task under a board-owned recovery action, with one open child task. */
-  async function seedActionWithOpenChild(companyId: string, agentId: string, title: string) {
-    const [parent] = await db.insert(issues).values({ companyId, title, status: "blocked", assigneeAgentId: agentId }).returning();
+  async function seedBoardAction(companyId: string, agentId: string, title: string, status: "blocked" | "done") {
+    const [parent] = await db.insert(issues).values({ companyId, title, status, assigneeAgentId: agentId }).returning();
     const [action] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: parent.id,
       kind: "deliberate_wait_without_target", ownerType: "board", cause: "deliberate_wait_without_target",
       fingerprint: title, nextAction: "Decide", wakePolicy: { type: "bounded_recovery_owner" } }).returning();
-    const [child] = await db.insert(issues).values({ companyId, title: `${title} child`, status: "todo",
-      parentId: parent.id, assigneeAgentId: agentId }).returning();
-    return { parent, action, child };
+    return { parent, action };
   }
   async function blockerIdsOf(issueId: string) {
     const rows = await db.select({ id: issueRelations.issueId }).from(issueRelations)
@@ -58,16 +56,28 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   }
   /** A blocked task under a recovery action whose open child waits on a pending decision. */
   async function seedHealthyActionWithOpenChild(companyId: string, agentId: string, title: string) {
-    const seeded = await seedActionWithOpenChild(companyId, agentId, title);
-    await db.insert(issueThreadInteractions).values({ companyId, issueId: seeded.child.id,
+    const seeded = await seedBoardAction(companyId, agentId, title, "blocked");
+    const [child] = await db.insert(issues).values({ companyId, title: `${title} child`, status: "todo",
+      parentId: seeded.parent.id, assigneeAgentId: agentId }).returning();
+    await db.insert(issueThreadInteractions).values({ companyId, issueId: child.id,
       kind: "request_confirmation", status: "pending", payload: { version: 1, prompt: "Child decision" } });
-    return seeded;
+    return { ...seeded, child };
   }
-  /** A blocked task under a recovery action that would wait on its own blocked child: a blocking cycle. */
-  async function seedCyclicAction(companyId: string, agentId: string, title: string) {
-    const seeded = await seedActionWithOpenChild(companyId, agentId, title);
-    await db.insert(issueRelations).values({ companyId, issueId: seeded.parent.id, relatedIssueId: seeded.child.id, type: "blocks" });
-    return seeded;
+  // Upstream already skips and retries source-blocking cycles. Inject faults
+  // in action finalization instead, outside that narrower catch.
+  function failActionResolutions(failures: ReadonlyMap<string, Error>) {
+    const realService = recoveryActionsModule.issueRecoveryActionService;
+    vi.spyOn(recoveryActionsModule, "issueRecoveryActionService").mockImplementation((...args) => {
+      const service = realService(...args);
+      return {
+        ...service,
+        resolveActiveForIssue: async (...resolveArgs) => {
+          const failure = failures.get(resolveArgs[0].sourceIssueId);
+          if (failure) throw failure;
+          return service.resolveActiveForIssue(...resolveArgs);
+        },
+      };
+    });
   }
   async function actionById(id: string) {
     const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, id));
@@ -79,7 +89,10 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   it("still reconciles every other recovery action when one throws, logs each failure and reports them", async () => {
     const companyId = await seedCompany();
     const agentId = await seedAgent(companyId, "Owner");
-    const cyclic = [await seedCyclicAction(companyId, agentId, "Cyclic A"), await seedCyclicAction(companyId, agentId, "Cyclic B")];
+    const failingActions = [await seedBoardAction(companyId, agentId, "Failing A", "done"),
+      await seedBoardAction(companyId, agentId, "Failing B", "done")];
+    const failures = new Map(failingActions.map(({ parent }) => [parent.id, new Error(`Could not resolve ${parent.title}`)]));
+    failActionResolutions(failures);
     const healthy = await seedHealthyActionWithOpenChild(companyId, agentId, "Healthy");
     const errorLog = vi.spyOn(logger, "error");
     const enqueueWakeup = vi.fn<RecoveryWakeup>(async () => { throw new Error("Unexpected recovery wake"); });
@@ -88,19 +101,17 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       .then(() => null, (thrown: unknown) => thrown);
 
     expect(error).toBeInstanceOf(AggregateError);
-    expect((error as AggregateError).errors).toEqual([
-      expect.objectContaining({ message: expect.stringMatching(/Blocking relations cannot contain cycles/) }),
-      expect.objectContaining({ message: expect.stringMatching(/Blocking relations cannot contain cycles/) }),
-    ]);
+    expect((error as AggregateError).errors).toHaveLength(2);
+    expect((error as AggregateError).errors).toEqual(expect.arrayContaining([...failures.values()]));
     expect(await actionById(healthy.action.id)).toMatchObject({ status: "resolved",
       resolutionNote: "durable_path_restored:healthy_child" });
     expect(await blockerIdsOf(healthy.parent.id)).toEqual([healthy.child.id]);
-    for (const { parent, action } of cyclic) {
+    for (const { parent, action } of failingActions) {
       expect(await actionById(action.id)).toMatchObject({ status: "active" });
       expect(await blockerIdsOf(parent.id)).toEqual([]);
       expect(errorLog).toHaveBeenCalledWith(
         expect.objectContaining({
-          err: expect.objectContaining({ message: expect.stringMatching(/Blocking relations cannot contain cycles/) }),
+          err: failures.get(parent.id),
           actionId: action.id,
           issueId: parent.id,
           companyId,
@@ -113,15 +124,17 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   it("rethrows a single failing recovery action as itself once the other actions have run", async () => {
     const companyId = await seedCompany();
     const agentId = await seedAgent(companyId, "Owner");
-    await seedCyclicAction(companyId, agentId, "Cyclic");
+    const failing = await seedBoardAction(companyId, agentId, "Failing", "done");
+    const failure = new Error("Could not resolve action");
+    failActionResolutions(new Map([[failing.parent.id, failure]]));
     const healthy = await seedHealthyActionWithOpenChild(companyId, agentId, "Healthy");
     const enqueueWakeup = vi.fn<RecoveryWakeup>(async () => { throw new Error("Unexpected recovery wake"); });
 
     const error = await recoveryService(db, { enqueueWakeup }).reconcileActiveRecoveryActions({ companyId })
       .then(() => null, (caught: unknown) => caught);
 
-    expect(error).not.toBeInstanceOf(AggregateError);
-    expect(error).toMatchObject({ message: expect.stringMatching(/Blocking relations cannot contain cycles/) });
+    expect(error).toBe(failure);
+    expect(await actionById(failing.action.id)).toMatchObject({ status: "active" });
     expect(await actionById(healthy.action.id)).toMatchObject({ status: "resolved" });
   });
 
@@ -205,7 +218,9 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   it("reports the action failures together with a failure of the stall wakes that run after them", async () => {
     const companyId = await seedCompany();
     const agentId = await seedAgent(companyId, "Owner");
-    await seedCyclicAction(companyId, agentId, "Cyclic");
+    const failing = await seedBoardAction(companyId, agentId, "Failing", "done");
+    const actionFailure = new Error("Could not resolve action");
+    failActionResolutions(new Map([[failing.parent.id, actionFailure]]));
     const stallFailure = new Error("stall wake read failed");
     vi.spyOn(blockerStallWakeups, "wakeWaitersOfStalledIssues").mockRejectedValue(stallFailure);
     const enqueueWakeup = vi.fn<RecoveryWakeup>(async () => { throw new Error("Unexpected recovery wake"); });
@@ -214,17 +229,16 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       .then(() => null, (caught: unknown) => caught);
 
     expect(error).toBeInstanceOf(AggregateError);
-    expect((error as AggregateError).errors).toEqual([
-      expect.objectContaining({ message: expect.stringMatching(/Blocking relations cannot contain cycles/) }),
-      stallFailure,
-    ]);
+    expect((error as AggregateError).errors).toEqual([actionFailure, stallFailure]);
   });
 
   it("reports the stranded issue failures together with a failure of the related recovery that runs after them", async () => {
     const companyId = await seedCompany();
     const agentId = await seedAgent(companyId, "Owner");
     // The related recovery after the stranded issues reconciles this action and throws.
-    await seedCyclicAction(companyId, agentId, "Cyclic");
+    const action = await seedBoardAction(companyId, agentId, "Failing action", "done");
+    const actionFailure = new Error("Could not resolve action");
+    failActionResolutions(new Map([[action.parent.id, actionFailure]]));
     const [failing] = await db.insert(issues).values({ companyId, title: "Failing", status: "todo",
       assigneeAgentId: await seedAgent(companyId, "Failing"), responsibleUserId: "responsible-user" }).returning();
     const strandedFailure = new Error("wake queue unavailable");
@@ -237,9 +251,6 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       .then(() => null, (caught: unknown) => caught);
 
     expect(error).toBeInstanceOf(AggregateError);
-    expect((error as AggregateError).errors).toEqual([
-      strandedFailure,
-      expect.objectContaining({ message: expect.stringMatching(/Blocking relations cannot contain cycles/) }),
-    ]);
+    expect((error as AggregateError).errors).toEqual([strandedFailure, actionFailure]);
   });
 });
