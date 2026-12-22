@@ -162,6 +162,15 @@ describe("pi-local terminal provider fallback", () => {
       event: { type: "tool_execution_update", toolCallId: "tool-1", toolName: "bash", partialResult: "working" },
       streamOnly: true,
     },
+    {
+      name: "a streamed turn-end has tool results but is omitted from retained stdout",
+      event: {
+        type: "turn_end",
+        message: { role: "assistant", stopReason: "toolUse", content: [] },
+        toolResults: [{ role: "toolResult", toolCallId: "tool-1", toolName: "read", content: [], isError: false }],
+      },
+      streamOnly: true,
+    },
   ])("skips fallback after $name followed by a terminal 503", async ({ event, streamOnly }) => {
     const line = JSON.stringify(event) + "\n";
     const stdout = (streamOnly ? "" : line) + failed("HTTP 503");
@@ -213,12 +222,31 @@ describe("pi-local terminal provider fallback", () => {
     }
   });
 
-  it("returns the primary failure if the separate fallback session file cannot be created", async () => {
+  it("rejects a bare fallback model before local discovery or provider execution", async () => {
+    const { ctx, logs } = fixture({ fallbackModel: "deepseek-v4-flash" });
+    const discover = vi.mocked(ensurePiModelConfiguredAndAvailable).mockClear();
+    runChildProcess.mockResolvedValueOnce(processResult(success));
+    const errorMessage = "Pi cannot start: Pi requires `adapterConfig.fallbackModel` in provider/model format.";
+
+    expect(await execute(ctx)).toMatchObject({
+      exitCode: 1, signal: null, timedOut: false, errorMessage,
+      executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+    });
+    expect(discover).not.toHaveBeenCalled();
+    expect(runChildProcess).not.toHaveBeenCalled();
+    expect(logs).toEqual([["stderr", `[paperclip] ${errorMessage}\n`]]);
+  });
+
+  it("returns the primary failure and logs the filesystem code without the fallback session path", async () => {
     const { ctx, logs } = fixture();
     const sessionFiles = await vi.importActual<typeof import("./session-files.js")>("./session-files.js");
     vi.mocked(ensurePiSessionFile)
       .mockImplementationOnce(sessionFiles.ensurePiSessionFile)
-      .mockRejectedValueOnce(new Error("session filesystem is read-only"));
+      .mockImplementationOnce(async (_target, sessionFile) => {
+        throw Object.assign(new Error(`EROFS: read-only file system, open '${sessionFile}'`), {
+          code: "EROFS", path: sessionFile, syscall: "open",
+        });
+      });
     const stdout = failed("HTTP 503");
     runChildProcess.mockResolvedValueOnce(processResult(stdout, "primary stderr"));
 
@@ -227,7 +255,9 @@ describe("pi-local terminal provider fallback", () => {
     expect(runChildProcess).toHaveBeenCalledTimes(1);
     expect(result).toMatchObject({ exitCode: 1, errorMessage: "HTTP 503", model: primaryModel });
     expect(result.resultJson).toEqual({ stdout, stderr: "primary stderr" });
-    expect(logs.some(([stream, chunk]) => stream === "stderr" && /fallback/i.test(chunk) && /session/i.test(chunk))).toBe(true);
+    const warning = logs.find(([stream, chunk]) => stream === "stderr" && /fallback/i.test(chunk) && /session/i.test(chunk));
+    expect(warning?.[1]).toContain("EROFS");
+    expect(warning?.[1]).not.toContain(vi.mocked(ensurePiSessionFile).mock.calls.at(-1)![1]);
   });
 
   it("preserves the base primary argv when fallbackModel is unset", async () => {

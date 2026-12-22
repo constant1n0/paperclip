@@ -337,6 +337,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         timeoutSec,
       });
 
+      if (fallback && (!fallback.provider || !parseModelId(fallback.model))) {
+        throw new Error("Pi requires `adapterConfig.fallbackModel` in provider/model format.");
+      }
       if (!executionTargetIsRemote) {
         const available = await ensurePiModelConfiguredAndAvailable({
           model,
@@ -348,9 +351,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           await onLog("stderr", `[paperclip] Configured Pi fallback model is unavailable: ${fallbackModel}. Continuing without fallback.\n`);
           fallback = null;
         }
-      }
-      if (fallback && (!fallback.provider || !parseModelId(fallback.model))) {
-        throw new Error("Pi requires `adapterConfig.fallbackModel` in provider/model format.");
       }
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
@@ -910,8 +910,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         if (!resumedPrimary) {
           try {
             await ensurePiSessionFile(sessionTarget, retryPath);
-          } catch {
-            await onLog("stderr", "[paperclip] Could not create the Pi fallback session; keeping the primary result.\n");
+          } catch (error) {
+            const rawCode = (error as NodeJS.ErrnoException | null)?.code;
+            const code = typeof rawCode === "string" && /^E[A-Z0-9]{1,15}(?![\s\S])/.test(rawCode) ? rawCode : "unknown";
+            await onLog("stderr", `[paperclip] Could not create the Pi fallback session (${code}); keeping the primary result.\n`);
             return toResult(primaryAttempt, recoveredSession);
           }
         }
