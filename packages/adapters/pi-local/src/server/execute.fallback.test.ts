@@ -9,7 +9,12 @@ const { home, runChildProcess } = await vi.hoisted(async () => {
   const { join } = await import("node:path");
   return {
     home: await mkdtemp(join(tmpdir(), "paperclip-pi-fallback-")),
-    runChildProcess: vi.fn(async (_runId: string, _command: string, _args: string[]) => processResult("")),
+    runChildProcess: vi.fn(async (
+      _runId: string,
+      _command: string,
+      _args: string[],
+      _options: Pick<Parameters<typeof import("@paperclipai/adapter-utils/server-utils").runChildProcess>[3], "onLog">,
+    ) => processResult("")),
   };
 });
 
@@ -25,9 +30,23 @@ vi.mock("@paperclipai/adapter-utils/server-utils", async (importOriginal) => ({
   runChildProcess,
 }));
 
-vi.mock("./models.js", () => ({ ensurePiModelConfiguredAndAvailable: vi.fn(async () => []) }));
+vi.mock("./models.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./models.js")>();
+  return {
+    ...actual,
+    ensurePiModelConfiguredAndAvailable: vi.fn<typeof actual.ensurePiModelConfiguredAndAvailable>(async () =>
+      [primaryModel, fallbackModel].map((id) => ({ id, label: id }))),
+  };
+});
+
+vi.mock("./session-files.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./session-files.js")>();
+  return { ...actual, ensurePiSessionFile: vi.fn(actual.ensurePiSessionFile) };
+});
 
 import { execute } from "./execute.js";
+import { ensurePiModelConfiguredAndAvailable, resetPiModelsCacheForTests } from "./models.js";
+import { ensurePiSessionFile } from "./session-files.js";
 
 const primaryModel = "primary/model";
 const fallbackModel = "backup/group/model";
@@ -125,6 +144,90 @@ describe("pi-local terminal provider fallback", () => {
     expect(result.resultJson).toEqual({ stdout, stderr: "primary stderr" });
     expect(logs).toEqual([]);
     expect(runChildProcess).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    {
+      name: "a read-only tool starts",
+      event: { type: "tool_execution_start", toolCallId: "tool-1", toolName: "read", args: { path: "README.md" } },
+      streamOnly: false,
+    },
+    {
+      name: "a failed tool ends without a retained start event",
+      event: { type: "tool_execution_end", toolCallId: "tool-1", toolName: "write", result: "failed", isError: true },
+      streamOnly: false,
+    },
+    {
+      name: "a tool update is streamed but omitted from the retained process output",
+      event: { type: "tool_execution_update", toolCallId: "tool-1", toolName: "bash", partialResult: "working" },
+      streamOnly: true,
+    },
+  ])("skips fallback after $name followed by a terminal 503", async ({ event, streamOnly }) => {
+    const line = JSON.stringify(event) + "\n";
+    const stdout = (streamOnly ? "" : line) + failed("HTTP 503");
+    const primary = processResult(stdout, "primary stderr");
+    function mockPrimary() {
+      runChildProcess.mockImplementationOnce(async (_id, _command, _args, { onLog }) => {
+        if (streamOnly) await onLog("stdout", line);
+        return primary;
+      });
+    }
+
+    mockPrimary();
+    const legacy = await execute(fixture({ fallbackModel: undefined }).ctx);
+    expect(legacy).toMatchObject({ exitCode: 1, errorMessage: "HTTP 503", resultJson: { stdout, stderr: "primary stderr" } });
+
+    runChildProcess.mockClear();
+    mockPrimary();
+    runChildProcess.mockResolvedValueOnce(processResult(success));
+    const { ctx, logs } = fixture();
+    const result = await execute(ctx);
+
+    expect(runChildProcess).toHaveBeenCalledTimes(1);
+    const sessionId = flag(runChildProcess.mock.calls[0][2], "--session");
+    expect(result).toEqual({ ...legacy, sessionId, sessionDisplayId: sessionId, sessionParams: { ...legacy.sessionParams, sessionId } });
+    expect(logs.some(([, chunk]) => /fallback/i.test(chunk) && /skip/i.test(chunk) && /tool/i.test(chunk))).toBe(true);
+  });
+
+  it.each([
+    { name: "healthy", stdout: success, exitCode: 0, errorMessage: null },
+    { name: "failing", stdout: failed("HTTP 503"), exitCode: 1, errorMessage: "HTTP 503" },
+  ])("runs a $name primary without fallback when the backup is absent from the model catalog", async ({ stdout, exitCode, errorMessage }) => {
+    const { ctx, logs } = fixture();
+    const models = await vi.importActual<typeof import("./models.js")>("./models.js");
+    vi.mocked(ensurePiModelConfiguredAndAvailable).mockImplementationOnce(models.ensurePiModelConfiguredAndAvailable);
+    runChildProcess.mockResolvedValueOnce(processResult("provider  model\nprimary  model\n"));
+    runChildProcess.mockResolvedValueOnce(processResult(stdout));
+
+    try {
+      const result = await execute(ctx);
+
+      expect(result).toMatchObject({ exitCode, errorMessage, model: primaryModel });
+      expect(result.resultJson).toEqual({ stdout, stderr: "" });
+      expect(runChildProcess).toHaveBeenCalledTimes(2);
+      expect(runChildProcess.mock.calls[0][2]).toEqual(["--list-models"]);
+      expect(flag(runChildProcess.mock.calls[1][2], "--model")).toBe("model");
+      expect(logs.some(([stream, chunk]) => stream === "stderr" && chunk.includes(fallbackModel) && /fallback/i.test(chunk) && /unavailable|not found|missing/i.test(chunk))).toBe(true);
+    } finally {
+      resetPiModelsCacheForTests();
+    }
+  });
+
+  it("returns the primary failure if the separate fallback session file cannot be created", async () => {
+    const { ctx, logs } = fixture();
+    const sessionFiles = await vi.importActual<typeof import("./session-files.js")>("./session-files.js");
+    vi.mocked(ensurePiSessionFile)
+      .mockImplementationOnce(sessionFiles.ensurePiSessionFile)
+      .mockRejectedValueOnce(new Error("session filesystem is read-only"));
+    const stdout = failed("HTTP 503");
+    runChildProcess.mockResolvedValueOnce(processResult(stdout, "primary stderr"));
+
+    const result = await execute(ctx);
+
+    expect(runChildProcess).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ exitCode: 1, errorMessage: "HTTP 503", model: primaryModel });
+    expect(result.resultJson).toEqual({ stdout, stderr: "primary stderr" });
+    expect(logs.some(([stream, chunk]) => stream === "stderr" && /fallback/i.test(chunk) && /session/i.test(chunk))).toBe(true);
   });
 
   it("preserves the base primary argv when fallbackModel is unset", async () => {

@@ -279,6 +279,14 @@ export function createPiJsonlParser() {
   };
 }
 
+export function isPiToolActivityLine(line: string): boolean {
+  if (!line.includes("tool_execution_") && !line.includes("toolResults")) return false;
+  const event = parseJson(line.trim());
+  return event?.type === "tool_execution_start" || event?.type === "tool_execution_update"
+    || event?.type === "tool_execution_end"
+    || (event?.type === "turn_end" && Array.isArray(event.toolResults) && event.toolResults.length > 0);
+}
+
 export function isPiUnknownSessionError(stdout: string, stderr: string): boolean {
   const haystack = `${stdout}\n${stderr}`
     .split(/\r?\n/)

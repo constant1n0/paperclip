@@ -54,7 +54,7 @@ import {
   DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE,
   sanitizeInheritedPaperclipEnv,
 } from "@paperclipai/adapter-utils/server-utils";
-import { isPiUnknownSessionError, parsePiJsonl, createPiJsonlParser } from "./parse.js";
+import { isPiToolActivityLine, isPiUnknownSessionError, parsePiJsonl, createPiJsonlParser } from "./parse.js";
 import { isRetryablePiProviderError } from "./provider-error.js";
 import {
   buildRemoteSessionPath,
@@ -178,7 +178,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const stdoutLogMode = resolvePiStdoutLogMode(config);
   const provider = parseModelProvider(model);
   const primary = { model, provider, thinking: asString(config.thinking, "").trim() };
-  const fallback = fallbackModel && fallbackModel !== model
+  let fallback = fallbackModel && fallbackModel !== model
     ? { model: fallbackModel, provider: parseModelProvider(fallbackModel), thinking: asString(config.fallbackThinking, "").trim() }
     : null;
 
@@ -337,17 +337,20 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         timeoutSec,
       });
 
-      if (fallback && (!fallback.provider || !parseModelId(fallback.model))) {
-        throw new Error("Pi requires `adapterConfig.fallbackModel` in provider/model format.");
-      }
       if (!executionTargetIsRemote) {
-        await ensurePiModelConfiguredAndAvailable({
+        const available = await ensurePiModelConfiguredAndAvailable({
           model,
-          fallbackModel,
           command,
           cwd,
           env: localRunEnv,
         });
+        if (fallback && !available.some((entry) => entry.id === fallbackModel)) {
+          await onLog("stderr", `[paperclip] Configured Pi fallback model is unavailable: ${fallbackModel}. Continuing without fallback.\n`);
+          fallback = null;
+        }
+      }
+      if (fallback && (!fallback.provider || !parseModelId(fallback.model))) {
+        throw new Error("Pi requires `adapterConfig.fallbackModel` in provider/model format.");
       }
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
@@ -675,6 +678,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         return { userPrompt, promptMetrics };
       };
 
+      let primaryUsedTools = false;
       const runAttempt = async (
         sessionFile: string,
         { userPrompt, promptMetrics }: Awaited<ReturnType<typeof preparePrompt>>,
@@ -699,8 +703,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         // Buffer stdout by lines to handle partial JSON chunks
         let stdoutBuffer = "";
         const compactStdoutLine = createPiStdoutCompactor(stdoutLogMode);
-        // Compaction only affects the persisted run log; parsePiJsonl reads the unfiltered proc.stdout.
+        const watchTools = Boolean(fallback) && selection === primary;
+        // Observe execution before compaction and before the process output cap can drop it.
         const emitCompacted = async (line: string, suffix: string) => {
+          if (watchTools && !primaryUsedTools) primaryUsedTools = isPiToolActivityLine(line);
           const compacted = compactStdoutLine(line);
           if (compacted !== null) {
             await onLog("stdout", compacted + suffix);
@@ -755,6 +761,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         // Display output is capped by the process transport. Keep accounting
         // from the full stream, including when no checkpoint callback is installed.
         const parsed = parsePiJsonl(proc.stdout);
+        if (watchTools && !primaryUsedTools) {
+          primaryUsedTools = parsed.toolCalls.length > 0 || proc.stdout.split("\n").some(isPiToolActivityLine);
+        }
         if (hasAccounting) {
           const retained = consumeAccounting("");
           parsed.usage = retained.usage;
@@ -891,9 +900,21 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           return toResult(primaryAttempt, recoveredSession);
         }
 
+        if (primaryUsedTools) {
+          await onLog("stderr", "[paperclip] Pi model fallback skipped because tools already ran.\n");
+          return toResult(primaryAttempt, recoveredSession);
+        }
+
         // The recovered primary started fresh, so the stale transcript copy is not usable.
         const retryPath = recoveredSession ? newSessionPath(`${new Date().toISOString()}-${randomUUID()}`) : fallbackPath;
-        if (!resumedPrimary) await ensurePiSessionFile(sessionTarget, retryPath);
+        if (!resumedPrimary) {
+          try {
+            await ensurePiSessionFile(sessionTarget, retryPath);
+          } catch {
+            await onLog("stderr", "[paperclip] Could not create the Pi fallback session; keeping the primary result.\n");
+            return toResult(primaryAttempt, recoveredSession);
+          }
+        }
         if (ctx.signal?.aborted) return toResult(primaryAttempt, recoveredSession);
         const fallbackUsed = { from: model, to: fallback.model, reason: failure.category };
         await onLog("stdout", `[paperclip] Pi model fallback: ${model} → ${fallback.model} (${failure.category}); retrying once.\n`);
