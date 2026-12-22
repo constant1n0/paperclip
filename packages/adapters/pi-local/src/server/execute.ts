@@ -56,6 +56,7 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 import { isPiToolActivityLine, isPiUnknownSessionError, parsePiJsonl, createPiJsonlParser } from "./parse.js";
 import { isRetryablePiProviderError } from "./provider-error.js";
+import { isPiFallbackAllowed } from "./fallback-policy.js";
 import {
   buildRemoteSessionPath,
   buildSessionPath,
@@ -339,6 +340,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
       if (fallback && (!fallback.provider || !parseModelId(fallback.model))) {
         throw new Error("Pi requires `adapterConfig.fallbackModel` in provider/model format.");
+      }
+      if (fallback && !isPiFallbackAllowed(provider, parseModelId(model), fallback.model)) {
+        await onLog("stderr", `[paperclip] Pi fallback policy rejected ${model} → ${fallback.model}; continuing without fallback.\n`);
+        fallback = null;
       }
       if (!executionTargetIsRemote) {
         const available = await ensurePiModelConfiguredAndAvailable({

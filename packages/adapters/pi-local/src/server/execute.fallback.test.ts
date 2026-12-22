@@ -30,6 +30,9 @@ vi.mock("@paperclipai/adapter-utils/server-utils", async (importOriginal) => ({
   runChildProcess,
 }));
 
+// Exercise the upstream fallback mechanism independently of this fork's policy.
+vi.mock("./fallback-policy.js", () => ({ isPiFallbackAllowed: () => true }));
+
 vi.mock("./models.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./models.js")>();
   return {
