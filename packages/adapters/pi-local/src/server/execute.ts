@@ -692,6 +692,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       };
 
       let primaryUsedTools = false;
+      let unusedSnapshot: string | null = null;
+      const fallbackCancelled = Symbol("Pi fallback cancelled before dispatch");
       const runAttempt = async (
         sessionFile: string,
         { userPrompt, promptMetrics }: Awaited<ReturnType<typeof preparePrompt>>,
@@ -751,6 +753,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           const parsed = consumeAccounting(stdout);
           return { usage: parsed.usage, costUsd: parsed.usage.costUsd, usageBasis: "per_run", provider, biller: resolvePiBiller(runtimeEnv, provider), billingType: "unknown", model, complete: parsed.sawAgentEnd };
         });
+        if (selection !== primary) {
+          if (ctx.signal?.aborted) throw fallbackCancelled;
+          if (unusedSnapshot === sessionFile) unusedSnapshot = null; // The dispatched retry owns this transcript.
+        }
         const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
           inheritedEnvProfile: "pi",
           onProcessStopped: providerStop.beginInvocation(),
@@ -869,13 +875,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       const fallbackPath = fallback && !paperclipBridge?.settleRunDisposition
         ? newSessionPath(`${new Date().toISOString()}-${randomUUID()}`)
         : null;
-      let unusedSnapshot: string | null = null;
       if (fallbackPath && canResumeSession) {
         try {
           await copyPiSession(sessionTarget, sessionPath, fallbackPath);
           unusedSnapshot = fallbackPath;
         } catch {
-          await onLog("stderr", "[paperclip] Could not copy the existing Pi session; model fallback is disabled for this run.\n");
+          await warnAboutPiFallback(onLog, "[paperclip] Could not copy the existing Pi session; model fallback is disabled for this run.\n");
         }
       }
 
@@ -926,7 +931,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           } catch (error) {
             const rawCode = (error as NodeJS.ErrnoException | null)?.code;
             const code = typeof rawCode === "string" && /^E[A-Z0-9]{1,15}(?![\s\S])/.test(rawCode) ? rawCode : "unknown";
-            await onLog("stderr", `[paperclip] Could not create the Pi fallback session (${code}); keeping the primary result.\n`);
+            await warnAboutPiFallback(onLog, `[paperclip] Could not create the Pi fallback session (${code}); keeping the primary result.\n`);
             return toResult(primaryAttempt, recoveredSession);
           }
         }
@@ -934,10 +939,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         const fallbackUsed = { from: model, to: fallback.model, reason: failure.category };
         await onLog("stdout", `[paperclip] Pi model fallback: ${model} → ${fallback.model} (${failure.category}); retrying once.\n`);
         if (ctx.signal?.aborted) return toResult(primaryAttempt, recoveredSession);
-        if (resumedPrimary) unusedSnapshot = null; // The retry transcript is now the session to persist.
         const retry = await runAttempt(retryPath, prompt, fallback).catch((error: unknown) => {
+          if (error === fallbackCancelled) return null;
           throw new Error(`Pi fallback failed: ${error instanceof Error ? error.message : String(error)}; primary failed: ${failure.message}`, { cause: error });
         });
+        if (!retry) return toResult(primaryAttempt, recoveredSession);
         const result = toResult(retry, false, "terminal");
         result.resultJson = { ...result.resultJson, fallbackUsed };
         if (result.timedOut || result.signal || result.exitCode !== 0 || result.errorCode) {

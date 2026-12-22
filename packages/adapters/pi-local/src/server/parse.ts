@@ -280,11 +280,14 @@ export function createPiJsonlParser() {
 }
 
 export function isPiToolActivityLine(line: string): boolean {
-  if (!line.includes("tool_execution_") && !line.includes("toolResults")) return false;
+  if (!line.includes("tool_execution_") && !line.includes("toolResult")) return false;
   const event = parseJson(line.trim());
   return event?.type === "tool_execution_start" || event?.type === "tool_execution_update"
     || event?.type === "tool_execution_end"
-    || (event?.type === "turn_end" && Array.isArray(event.toolResults) && event.toolResults.length > 0);
+    || (event?.type === "turn_end" && Array.isArray(event.toolResults) && event.toolResults.length > 0)
+    || (event?.type === "message_end" && asRecord(event.message)?.role === "toolResult")
+    || (event?.type === "agent_end" && Array.isArray(event.messages)
+      && event.messages.some((message: unknown) => asRecord(message)?.role === "toolResult"));
 }
 
 export function isPiUnknownSessionError(stdout: string, stderr: string): boolean {

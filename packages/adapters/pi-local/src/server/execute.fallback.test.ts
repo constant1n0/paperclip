@@ -46,6 +46,7 @@ vi.mock("./session-files.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./session-files.js")>();
   return {
     ...actual,
+    copyPiSession: vi.fn(actual.copyPiSession),
     ensurePiSessionFile: vi.fn(actual.ensurePiSessionFile),
     discardPiSessionCopy: vi.fn(actual.discardPiSessionCopy),
   };
@@ -53,7 +54,7 @@ vi.mock("./session-files.js", async (importOriginal) => {
 
 import { execute } from "./execute.js";
 import { ensurePiModelConfiguredAndAvailable, resetPiModelsCacheForTests } from "./models.js";
-import { discardPiSessionCopy, ensurePiSessionFile } from "./session-files.js";
+import { copyPiSession, discardPiSessionCopy, ensurePiSessionFile } from "./session-files.js";
 
 const primaryModel = "primary/model";
 const fallbackModel = "backup/group/model";
@@ -452,6 +453,61 @@ describe("pi-local terminal provider fallback", () => {
       sessionId: flag(retry, "--session"), clearSession: false,
       resultJson: { stdout: success, stderr: "", fallbackUsed: { from: primaryModel, to: fallbackModel, reason: "provider_unavailable" } },
     });
+  });
+
+  it("S4: does not spawn after onMeta cancels the fallback", async () => {
+    const { ctx } = fixture();
+    const abort = new AbortController();
+    ctx.signal = abort.signal;
+    ctx.onMeta = async ({ commandArgs }) => {
+      await Promise.resolve();
+      if (commandArgs?.includes("backup")) abort.abort();
+    };
+    runChildProcess.mockResolvedValueOnce(processResult(failed("HTTP 503"))).mockResolvedValueOnce(processResult(success));
+    const result = await execute(ctx);
+    expect(abort.signal.aborted).toBe(true);
+    expect(runChildProcess).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ exitCode: 1, errorMessage: "HTTP 503" });
+    expect(result.resultJson).not.toHaveProperty("fallbackUsed");
+  });
+
+  it.each(["message_end", "agent_end"])("S4: suppresses fallback on toolResult in %s alone", async (type) => {
+    const { ctx } = fixture();
+    const toolResult = { role: "toolResult", toolName: "read", toolCallId: "tool-1", content: [{ type: "text", text: "data" }], isError: false };
+    const error = { role: "assistant", content: [], stopReason: "error", errorMessage: "HTTP 503" };
+    const marker = JSON.stringify(type === "message_end" ? { type, message: toolResult } : { type, messages: [toolResult, error] });
+    const stdout = type === "agent_end" ? marker : failed("HTTP 503");
+    runChildProcess.mockImplementationOnce(async (_id, _cmd, _argv, { onLog }) => {
+      if (type === "message_end") await onLog("stdout", marker + "\n");
+      return processResult(stdout);
+    }).mockResolvedValueOnce(processResult(success));
+    expect(await execute(ctx)).toMatchObject({ exitCode: 1, errorMessage: "HTTP 503", resultJson: { stdout, stderr: "" } });
+    expect(runChildProcess).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["snapshot copy", "fallback session creation"])("S2: preserves the primary when %s and its warning fail", async (phase) => {
+    const { ctx } = fixture();
+    const copy = phase === "snapshot copy";
+    const actual = await vi.importActual<typeof import("./session-files.js")>("./session-files.js");
+    const ioError = Object.assign(new Error("unwritable"), { code: "EACCES" });
+    if (copy) {
+      const dir = join(home, ".pi", "paperclips");
+      await mkdir(dir, { recursive: true });
+      const sessionId = join(dir, "fallback-snapshot-warning.jsonl");
+      await writeFile(sessionId, JSON.stringify({ type: "session", id: "snapshot-warning", cwd: home }) + "\n");
+      ctx.runtime.sessionId = sessionId;
+      ctx.runtime.sessionParams = { sessionId, cwd: home };
+      vi.mocked(copyPiSession).mockRejectedValueOnce(ioError);
+    } else {
+      vi.mocked(ensurePiSessionFile).mockImplementationOnce(actual.ensurePiSessionFile).mockRejectedValueOnce(ioError);
+    }
+    ctx.onLog = async (stream, chunk) => {
+      if (stream === "stderr" && /Could not (copy|create)/.test(chunk)) throw new Error("log sink offline");
+    };
+    const stdout = copy ? success : failed("HTTP 503");
+    runChildProcess.mockResolvedValueOnce(processResult(stdout));
+    expect(await execute(ctx)).toMatchObject({ exitCode: copy ? 0 : 1, errorMessage: copy ? null : "HTTP 503", resultJson: { stdout, stderr: "" } });
+    expect(runChildProcess).toHaveBeenCalledTimes(1);
   });
 
   it("does not retry a transient assistant error recovered by Pi before the terminal response", async () => {
