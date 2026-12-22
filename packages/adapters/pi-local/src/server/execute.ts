@@ -766,6 +766,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       const toResult = (
         attempt: Awaited<ReturnType<typeof runAttempt>>,
         clearSessionOnMissingSession = false,
+        errorSource: "legacy" | "terminal" = "legacy",
       ): AdapterExecutionResult => {
         const { model, provider } = attempt;
         if (attempt.proc.timedOut) {
@@ -798,7 +799,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
         const stderrLine = firstNonEmptyLine(attempt.proc.stderr);
         const rawExitCode = attempt.proc.exitCode;
-        const parsedError = attempt.parsed.errors.find((error) => error.trim().length > 0) ?? "";
+        const parsedError = errorSource === "terminal"
+          ? attempt.parsed.terminalError?.message ?? ""
+          : attempt.parsed.errors.find((error) => error.trim().length > 0) ?? "";
         const effectiveExitCode = (rawExitCode ?? 0) === 0 && parsedError ? 1 : rawExitCode;
         const processError = parsedError || stderrLine || `Pi exited with code ${rawExitCode ?? -1}`;
 
@@ -838,7 +841,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       const newSessionPath = (stamp: string) => executionTargetIsRemote && remoteSessionRootDir
         ? buildRemoteSessionPath(remoteSessionRootDir, agent.id, stamp)
         : buildSessionPath(agent.id, stamp);
-      const prompt = await preparePrompt(canResumeSession);
+      let prompt = await preparePrompt(canResumeSession);
       // The duplex bridge has a one-shot terminal latch. Reusing it for a
       // second process could mask a channel loss during that process.
       const fallbackPath = fallback && !paperclipBridge?.settleRunDisposition
@@ -855,14 +858,15 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       }
 
       try {
-        const initial = await runAttempt(sessionPath, prompt);
-        const initialFailed =
-          !initial.proc.timedOut && ((initial.proc.exitCode ?? 0) !== 0 || initial.parsed.errors.length > 0);
+        const didFail = ({ proc, parsed }: Awaited<ReturnType<typeof runAttempt>>) =>
+          !proc.timedOut && ((proc.exitCode ?? 0) !== 0 || parsed.errors.length > 0);
+        let primaryAttempt = await runAttempt(sessionPath, prompt);
+        let recoveredSession = false;
 
         if (
           canResumeSession &&
-          initialFailed &&
-          isPiUnknownSessionError(initial.proc.stdout, initial.proc.stderr)
+          didFail(primaryAttempt) &&
+          isPiUnknownSessionError(primaryAttempt.proc.stdout, primaryAttempt.proc.stderr)
         ) {
           await onLog(
             "stdout",
@@ -870,28 +874,34 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           );
           const freshPath = newSessionPath(new Date().toISOString());
           await ensurePiSessionFile({ ...sessionTarget, executionTarget }, freshPath);
-          return toResult(await runAttempt(freshPath, await preparePrompt(false)), true);
+          prompt = await preparePrompt(false);
+          primaryAttempt = await runAttempt(freshPath, prompt);
+          recoveredSession = true;
         }
 
-        const failure = initial.parsed.terminalError;
-        if (fallback && paperclipBridge?.settleRunDisposition && initialFailed && failure && isRetryablePiProviderError(failure.category)) {
+        const resumedPrimary = canResumeSession && !recoveredSession;
+        const primaryFailed = didFail(primaryAttempt);
+        const failure = primaryAttempt.parsed.terminalError;
+        if (fallback && paperclipBridge?.settleRunDisposition && primaryFailed && failure && isRetryablePiProviderError(failure.category)) {
           await onLog("stderr", "[paperclip] Pi model fallback is not available on the duplex bridge.\n");
         }
-        if (!fallback || !fallbackPath || !initialFailed || !failure || !isRetryablePiProviderError(failure.category)
-          || initial.proc.exitCode === null || initial.proc.signal || initial.proc.errorCode || ctx.signal?.aborted
-          || (canResumeSession && !unusedSnapshot)) {
-          return toResult(initial);
+        if (!fallback || !fallbackPath || !primaryFailed || !failure || !isRetryablePiProviderError(failure.category)
+          || primaryAttempt.proc.exitCode === null || primaryAttempt.proc.signal || primaryAttempt.proc.errorCode || ctx.signal?.aborted
+          || (resumedPrimary && !unusedSnapshot)) {
+          return toResult(primaryAttempt, recoveredSession);
         }
 
-        if (!canResumeSession) await ensurePiSessionFile(sessionTarget, fallbackPath);
-        if (ctx.signal?.aborted) return toResult(initial);
+        // The recovered primary started fresh, so the stale transcript copy is not usable.
+        const retryPath = recoveredSession ? newSessionPath(`${new Date().toISOString()}-${randomUUID()}`) : fallbackPath;
+        if (!resumedPrimary) await ensurePiSessionFile(sessionTarget, retryPath);
+        if (ctx.signal?.aborted) return toResult(primaryAttempt, recoveredSession);
         const fallbackUsed = { from: model, to: fallback.model, reason: failure.category };
         await onLog("stdout", `[paperclip] Pi model fallback: ${model} → ${fallback.model} (${failure.category}); retrying once.\n`);
-        unusedSnapshot = null; // The retry transcript is now the session to persist.
-        const retry = await runAttempt(fallbackPath, prompt, fallback).catch((error: unknown) => {
+        if (resumedPrimary) unusedSnapshot = null; // The retry transcript is now the session to persist.
+        const retry = await runAttempt(retryPath, prompt, fallback).catch((error: unknown) => {
           throw new Error(`Pi fallback failed: ${error instanceof Error ? error.message : String(error)}; primary failed: ${failure.message}`, { cause: error });
         });
-        const result = toResult(retry);
+        const result = toResult(retry, false, "terminal");
         result.resultJson = { ...result.resultJson, fallbackUsed };
         if (result.timedOut || result.signal || result.exitCode !== 0 || result.errorCode) {
           const detail = result.errorMessage || (result.signal ? `Pi stopped with signal ${result.signal}` : `Pi exited with code ${result.exitCode ?? -1}`);

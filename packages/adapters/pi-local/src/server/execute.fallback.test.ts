@@ -191,6 +191,58 @@ describe("pi-local terminal provider fallback", () => {
     expect(result).toMatchObject({ exitCode: 0, sessionId: flag(retry, "--session"), sessionParams: { cwd: home } });
   });
 
+  it("succeeds when the fallback answers after Pi recovers from a transient 503", async () => {
+    const { ctx } = fixture();
+    const transient = JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "HTTP 503" } });
+    const stdout = [transient, JSON.stringify({ type: "auto_retry_end", success: true }), success].join("\n");
+    runChildProcess.mockResolvedValueOnce(processResult(failed("insufficient_quota")));
+    runChildProcess.mockResolvedValueOnce(processResult(stdout));
+
+    const result = await execute(ctx);
+
+    expect(runChildProcess).toHaveBeenCalledTimes(2);
+    expect(result).toMatchObject({
+      exitCode: 0, errorMessage: null, summary: "Fallback answered.",
+      resultJson: { stdout, stderr: "", fallbackUsed: { from: primaryModel, to: fallbackModel, reason: "quota" } },
+    });
+  });
+
+  it("tries the fallback with a fresh prompt and separate session after stale-session recovery gets a 503", async () => {
+    const { ctx } = fixture({ bootstrapPromptTemplate: "Fresh bootstrap." });
+    const dir = join(home, ".pi", "paperclips");
+    await mkdir(dir, { recursive: true });
+    const sessionId = join(dir, "stale.jsonl");
+    await writeFile(sessionId, `${JSON.stringify({ type: "session", id: "stale", cwd: home })}\n`);
+    ctx.runtime.sessionId = sessionId;
+    ctx.runtime.sessionParams = { sessionId, cwd: home };
+    runChildProcess.mockResolvedValueOnce({ ...processResult("", "unknown session id"), exitCode: 1 });
+    runChildProcess.mockImplementationOnce(async (_id, _command, args) => {
+      await appendFile(flag(args, "--session"), "failed fresh primary turn\n");
+      return processResult(failed("HTTP 503"));
+    });
+    runChildProcess.mockImplementationOnce(async (_id, _command, args) => {
+      expect(await readFile(flag(args, "--session"), "utf8")).toBe("");
+      return processResult(success);
+    });
+
+    const result = await execute(ctx);
+
+    expect(runChildProcess).toHaveBeenCalledTimes(3);
+    const [resumed, fresh, retry] = runChildProcess.mock.calls.map((call) => call[2]);
+    expect(flag(resumed, "--session")).toBe(sessionId);
+    expect(flag(fresh, "--model")).toBe("model");
+    expect(flag(retry, "--model")).toBe("group/model");
+    expect(new Set([flag(resumed, "--session"), flag(fresh, "--session"), flag(retry, "--session")]).size).toBe(3);
+    expect(resumed.at(-1)).not.toContain("Fresh bootstrap.");
+    expect(fresh.at(-1)).toContain("Fresh bootstrap.");
+    expect(retry.at(-1)).toBe(fresh.at(-1));
+    expect(result).toMatchObject({
+      exitCode: 0, errorMessage: null, summary: "Fallback answered.",
+      sessionId: flag(retry, "--session"), clearSession: false,
+      resultJson: { stdout: success, stderr: "", fallbackUsed: { from: primaryModel, to: fallbackModel, reason: "provider_unavailable" } },
+    });
+  });
+
   it("does not retry a transient assistant error recovered by Pi before the terminal response", async () => {
     const { ctx } = fixture();
     const transient = JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "HTTP 503" } });
