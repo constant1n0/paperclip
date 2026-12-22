@@ -350,8 +350,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         throw new Error("Pi requires `adapterConfig.fallbackModel` in provider/model format.");
       }
       if (fallback && !isPiFallbackAllowed(provider, parseModelId(model), fallback.model)) {
-        await onLog("stderr", `[paperclip] Pi fallback policy rejected ${model} → ${fallback.model}; continuing without fallback.\n`);
         fallback = null;
+        await warnAboutPiFallback(onLog, `[paperclip] Pi fallback policy rejected ${model} → ${fallbackModel}; continuing without fallback.\n`);
       }
       if (!executionTargetIsRemote) {
         const available = await ensurePiModelConfiguredAndAvailable({

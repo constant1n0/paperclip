@@ -52,7 +52,11 @@ function processResult(stdout: string, stderr = "") {
   return { exitCode: 0, signal: null, timedOut: false, stdout, stderr, pid: 1, startedAt: new Date().toISOString() };
 }
 
-async function runWithSavedSession(model: string, fallbackModel?: string) {
+async function runWithSavedSession(
+  model: string,
+  fallbackModel?: string,
+  onLog?: AdapterExecutionContext["onLog"],
+) {
   const dir = join(home, ".pi", "paperclips");
   await mkdir(dir, { recursive: true });
   const sessionId = join(dir, "existing.jsonl");
@@ -70,7 +74,10 @@ async function runWithSavedSession(model: string, fallbackModel?: string) {
     runtime: { sessionId, sessionParams: { sessionId, cwd: home }, sessionDisplayId: sessionId, taskKey: null },
     config: { command: "pi", cwd: home, model, ...(fallbackModel ? { fallbackModel } : {}) },
     context: {},
-    onLog: async (stream, chunk) => { logs.push([stream, chunk]); },
+    onLog: async (stream, chunk) => {
+      logs.push([stream, chunk]);
+      await onLog?.(stream, chunk);
+    },
   };
   const result = await execute(ctx);
   expect(await readFile(sessionId, "utf8")).toBe(history);
@@ -100,6 +107,13 @@ describe("fork Pi fallback policy", () => {
     "allows %s to fall back to %s", async (model, fallbackModel) => {
       const { result, logs } = await runWithSavedSession(model, fallbackModel);
       expect(runChildProcess).toHaveBeenCalledTimes(2);
+      const [primaryArgs, fallbackArgs] = runChildProcess.mock.calls.map((call) => call[2]);
+      const [primaryProvider, primaryId] = model.split("/");
+      const [fallbackProvider, fallbackId] = fallbackModel.split("/");
+      expect(primaryArgs[primaryArgs.indexOf("--provider") + 1]).toBe(primaryProvider);
+      expect(primaryArgs[primaryArgs.indexOf("--model") + 1]).toBe(primaryId);
+      expect(fallbackArgs[fallbackArgs.indexOf("--provider") + 1]).toBe(fallbackProvider);
+      expect(fallbackArgs[fallbackArgs.indexOf("--model") + 1]).toBe(fallbackId);
       expect(copyPiSession).toHaveBeenCalledTimes(1);
       expect(result).toMatchObject({
         exitCode: 0, errorMessage: null, summary: "Backup answered.", model: fallbackModel,
@@ -121,6 +135,16 @@ describe("fork Pi fallback policy", () => {
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain(model);
     expect(warnings[0]).toContain(fallbackModel);
+  });
+
+  it("runs the primary without a rejected fallback even if the policy warning cannot be logged", async () => {
+    const model = "openai-codex/gpt-5.4";
+    const { result, logs, sessionId } = await runWithSavedSession(model, nanDeepseek, async (stream, chunk) => {
+      if (stream === "stderr" && /\bfallback policy\b/i.test(chunk)) throw new Error("log sink unavailable");
+    });
+
+    expectPrimaryFailure(result, model, sessionId);
+    expect(policyWarnings(logs)).toEqual([expect.stringContaining(`${model} → ${nanDeepseek}`)]);
   });
 
   it("leaves a primary failure without a configured fallback untouched and silent", async () => {
