@@ -1,10 +1,14 @@
-import { asNumber, asString, parseJson, parseObject } from "@paperclipai/adapter-utils/server-utils";
+import { asNumber, asString, parseJson } from "@paperclipai/adapter-utils/server-utils";
+import { classifyPiProviderError, type PiProviderErrorCategory } from "./provider-error.js";
+
+type PiTerminalError = { message: string; category: PiProviderErrorCategory };
 
 interface ParsedPiOutput {
   sawAgentEnd: boolean;
   sessionId: string | null;
   messages: string[];
   errors: string[];
+  terminalError: PiTerminalError | null;
   usage: {
     inputTokens: number;
     outputTokens: number;
@@ -40,6 +44,7 @@ export function createPiJsonlParser() {
     sessionId: null,
     messages: [],
     errors: [],
+    terminalError: null,
     usage: {
       inputTokens: 0,
       outputTokens: 0,
@@ -49,6 +54,17 @@ export function createPiJsonlParser() {
     finalMessage: null,
     toolCalls: [],
   };
+
+  function setTerminalError(message: string, envelope: Record<string, unknown>, aborted = false) {
+    const detail = asRecord(envelope.error);
+    const status = envelope.statusCode ?? envelope.status ?? detail?.statusCode ?? detail?.status;
+    const code = asString(detail?.code ?? envelope.code, "");
+    const category = aborted ? "abort" : classifyPiProviderError(code ? `${message} (${code})` : message, status);
+    // The same terminal assistant message appears in more than one envelope.
+    // A copy without status information must not erase a known classification.
+    if (category === "unknown" && result.terminalError?.message === message) return;
+    result.terminalError = { message, category };
+  }
 
   let missingCost = false;
   function addCost(value: unknown) {
@@ -81,6 +97,20 @@ export function createPiJsonlParser() {
         if (!result.errors.includes(error)) result.errors.push(error);
       }
 
+      // Fallback eligibility is separate from the legacy accumulated errors.
+      // agent_end contains earlier turns, so only consider its last assistant.
+      const assistant = asRecord(terminalMessages.findLast((message) => asRecord(message)?.role === "assistant"));
+      if (assistant) {
+        const aborted = assistant.stopReason === "aborted";
+        if (assistant.stopReason === "error" || aborted) {
+          const detail = asRecord(assistant.error);
+          const message = asString(assistant.errorMessage ?? detail?.message, "").trim();
+          setTerminalError(message || (aborted ? "Pi request aborted." : "Pi provider request failed."), assistant, aborted);
+        } else if (assistant.stopReason === "stop" || assistant.stopReason === "length" || assistant.stopReason === "toolUse") {
+          result.terminalError = null;
+        }
+      }
+
       // RPC protocol messages - skip these (internal implementation detail)
       if (eventType === "response" || eventType === "extension_ui_request" || eventType === "extension_ui_response" || eventType === "extension_error") {
         continue;
@@ -109,6 +139,11 @@ export function createPiJsonlParser() {
         if (!succeeded) {
           const finalError = asString(event.finalError, "").trim();
           result.errors.push(finalError || "Pi exhausted automatic retries without producing a response.");
+          if (result.terminalError?.category !== "abort" && (finalError || !result.terminalError)) {
+            setTerminalError(finalError || "Pi exhausted automatic retries without producing a response.", event);
+          }
+        } else {
+          result.terminalError = null;
         }
         continue;
       }
@@ -185,6 +220,9 @@ export function createPiJsonlParser() {
         if (message) {
           result.errors.push(message);
         }
+        const detail = asRecord(event.error);
+        const terminalMessage = asString(event.message ?? detail?.message, "").trim();
+        if (terminalMessage && result.terminalError?.category !== "abort") setTerminalError(terminalMessage, event);
         continue;
       }
 

@@ -26,6 +26,8 @@ Core fields:
 - promptTemplate (string, optional): user prompt template passed via -p flag
 - model (string, required): Pi model id in provider/model format (for example xai/grok-4)
 - thinking (string, optional): thinking level (off, minimal, low, medium, high, xhigh)
+- fallbackModel (string, optional): a different Pi provider/model ID from \`pi --list-models\`.
+- fallbackThinking (string, optional): thinking level for the fallback attempt only. If unset, Paperclip does not pass a fallback --thinking override.
 - command (string, optional): defaults to "pi"
 - env (object, optional): KEY=VALUE environment variables
 
@@ -51,6 +53,8 @@ Notes:
 - Pi supports multiple providers and models. Use \`pi --list-models\` to list available options.
 - Paperclip requires an explicit \`model\` value for \`pi_local\` agents.
 - Sessions are stored in ~/.pi/paperclips/ and resumed with --session.
+- If the terminal Pi provider error is quota, auth, rate limit, unavailability, timeout, or network, a configured fallback is tried once with the same prompt. Invalid requests, context limits, aborts, and unknown errors do not trigger it. A Paperclip process timeout is not a provider timeout. Fallback is not available on the sandbox duplex bridge.
+- A resumed retry starts from a copy of the pre-attempt history; a fresh retry uses a separate fresh session. Earlier tool side effects are not rolled back. A successful retry is a successful run, with fallbackUsed in its result and a run-log entry. If the retry fails, the error includes both reasons.
 - All tools (read, bash, edit, write, grep, find, ls) are enabled by default.
 - Agent instructions are appended to Pi's system prompt via --append-system-prompt, while the user task is sent via -p.
 `;

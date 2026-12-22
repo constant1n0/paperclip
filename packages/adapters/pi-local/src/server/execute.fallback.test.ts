@@ -1,0 +1,202 @@
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AdapterExecutionContext } from "@paperclipai/adapter-utils";
+
+const { home, runChildProcess } = await vi.hoisted(async () => {
+  const { mkdtemp } = await import("node:fs/promises");
+  const { tmpdir } = await vi.importActual<typeof import("node:os")>("node:os");
+  const { join } = await import("node:path");
+  return {
+    home: await mkdtemp(join(tmpdir(), "paperclip-pi-fallback-")),
+    runChildProcess: vi.fn(async (_runId: string, _command: string, _args: string[]) => processResult("")),
+  };
+});
+
+vi.mock("node:os", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:os")>();
+  return { ...actual, default: { ...actual, homedir: () => home } };
+});
+
+vi.mock("@paperclipai/adapter-utils/server-utils", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@paperclipai/adapter-utils/server-utils")>()),
+  ensureCommandResolvable: vi.fn(async () => undefined),
+  resolveCommandForLogs: vi.fn(async () => "pi"),
+  runChildProcess,
+}));
+
+vi.mock("./models.js", () => ({ ensurePiModelConfiguredAndAvailable: vi.fn(async () => []) }));
+
+import { execute } from "./execute.js";
+
+const primaryModel = "primary/model";
+const fallbackModel = "backup/group/model";
+
+function processResult(stdout: string, stderr = "") {
+  return { exitCode: 0, signal: null, timedOut: false, stdout, stderr, pid: 1, startedAt: new Date().toISOString() };
+}
+
+function assistantEvents(message: Record<string, unknown>) {
+  const assistant = { role: "assistant", content: [], ...message };
+  return [
+    { type: "message_end", message: assistant },
+    { type: "turn_end", message: assistant, toolResults: [] },
+    { type: "agent_end", messages: [assistant] },
+  ].map((event) => JSON.stringify(event)).join("\n");
+}
+
+function failed(errorMessage: string, fields: Record<string, unknown> = {}) {
+  return assistantEvents({ stopReason: "error", errorMessage, ...fields });
+}
+
+function flag(args: string[], name: string) {
+  return args[args.indexOf(name) + 1];
+}
+
+function fixture(config: Record<string, unknown> = {}) {
+  const logs: Array<[string, string]> = [];
+  const ctx: AdapterExecutionContext = {
+    runId: "pi-fallback-test",
+    agent: { id: "agent-1", companyId: "company-1", name: "Pi", adapterType: "pi_local", adapterConfig: {} },
+    runtime: { sessionId: null, sessionDisplayId: null, sessionParams: null, taskKey: null },
+    config: { command: "pi", cwd: home, model: primaryModel, thinking: "high", fallbackModel, promptTemplate: "Do the task.", ...config },
+    context: {},
+    onLog: async (stream, chunk) => { logs.push([stream, chunk]); },
+  };
+  return { ctx, logs };
+}
+
+const success = assistantEvents({ stopReason: "stop", content: [{ type: "text", text: "Fallback answered." }] });
+
+describe("pi-local terminal provider fallback", () => {
+  beforeEach(() => { runChildProcess.mockReset(); });
+  afterAll(async () => { await rm(home, { recursive: true, force: true }); });
+
+  it.each([
+    ["quota", "insufficient_quota", {}],
+    ["provider_unavailable", "HTTP 503", {}],
+    ["provider_unavailable", "Provider failed", { statusCode: 503 }],
+    ["auth", "HTTP 401", {}],
+    ["rate_limit", "HTTP 429", {}],
+    ["timeout", "Request timed out", {}],
+    ["network", "fetch failed: ECONNRESET", {}],
+  ])("retries %s (%s) once and returns only the successful fallback result", async (reason, error, fields) => {
+    const { ctx, logs } = fixture({ fallbackThinking: "low" });
+    runChildProcess.mockResolvedValueOnce(processResult(failed(error, fields), "primary error output"));
+    runChildProcess.mockResolvedValueOnce(processResult(success));
+
+    const result = await execute(ctx);
+
+    expect(runChildProcess).toHaveBeenCalledTimes(2);
+    const [primary, retry] = runChildProcess.mock.calls.map((call) => call[2]);
+    expect(flag(primary, "--thinking")).toBe("high");
+    expect(flag(retry, "--provider")).toBe("backup");
+    expect(flag(retry, "--model")).toBe("group/model");
+    expect(flag(retry, "--thinking")).toBe("low");
+    expect(retry.at(-1)).toBe(primary.at(-1));
+    expect(flag(retry, "--session")).not.toBe(flag(primary, "--session"));
+    expect(result).toMatchObject({
+      exitCode: 0, errorMessage: null, summary: "Fallback answered.", provider: "backup", model: fallbackModel,
+      sessionId: flag(retry, "--session"),
+      resultJson: { stdout: success, stderr: "", fallbackUsed: { from: primaryModel, to: fallbackModel, reason } },
+    });
+    expect(logs.some(([, chunk]) => chunk.includes("fallback") && chunk.includes(primaryModel) && chunk.includes(fallbackModel) && chunk.includes(reason))).toBe(true);
+  });
+
+  it.each([
+    ["invalid request despite 503", "HTTP 503: invalid_request_error", {}],
+    ["context length despite 429", "HTTP 429: context_length_exceeded", {}],
+    ["unknown", "Unexpected provider output", {}],
+    ["abort despite 503", "HTTP 503: request aborted", {}],
+  ])("does not retry %s", async (_label, error, fields) => {
+    const { ctx } = fixture();
+    const stdout = failed(error, fields);
+    runChildProcess.mockResolvedValueOnce(processResult(stdout));
+    expect(await execute(ctx)).toMatchObject({ exitCode: 1, errorMessage: error, resultJson: { stdout, stderr: "" } });
+    expect(runChildProcess).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([undefined, primaryModel])("preserves primary failure with fallbackModel=%s", async (configuredFallback) => {
+    const { ctx, logs } = fixture({ fallbackModel: configuredFallback });
+    const stdout = failed("insufficient_quota");
+    runChildProcess.mockResolvedValueOnce(processResult(stdout, "primary stderr"));
+    const result = await execute(ctx);
+    expect(result).toMatchObject({ exitCode: 1, errorMessage: "insufficient_quota", model: primaryModel });
+    expect(result.resultJson).toEqual({ stdout, stderr: "primary stderr" });
+    expect(logs).toEqual([]);
+    expect(runChildProcess).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves the base primary argv when fallbackModel is unset", async () => {
+    const { ctx } = fixture({ fallbackModel: undefined, extraArgs: ["--no-extensions"] });
+    runChildProcess.mockResolvedValueOnce(processResult(success));
+
+    const result = await execute(ctx);
+
+    expect(result).toMatchObject({ exitCode: 0, errorMessage: null });
+    expect(runChildProcess).toHaveBeenCalledTimes(1);
+    expect(runChildProcess.mock.calls[0][2]).toEqual([
+      "--mode", "json", "-p",
+      "--append-system-prompt", "Do the task.",
+      "--provider", "primary",
+      "--model", "model",
+      "--thinking", "high",
+      "--tools", "read,bash,edit,write,grep,find,ls",
+      "--session", result.sessionId,
+      "--skill", join(home, ".pi", "agent", "skills"),
+      "--no-extensions",
+      "--extension", expect.stringMatching(/[/\\]openrouter-attribution\.mjs$/),
+      "Do the task.",
+    ]);
+  });
+
+  it("reports both failure reasons and never retries the fallback itself", async () => {
+    const { ctx } = fixture();
+    const stdout = failed("HTTP 429: Too many requests");
+    runChildProcess.mockResolvedValueOnce(processResult(failed("insufficient_quota")));
+    runChildProcess.mockResolvedValueOnce(processResult(stdout));
+    const result = await execute(ctx);
+    expect(result.exitCode).toBe(1);
+    expect(result.errorMessage).toContain("insufficient_quota");
+    expect(result.errorMessage).toContain("HTTP 429: Too many requests");
+    expect(result.resultJson).toMatchObject({ stdout, stderr: "", fallbackUsed: { from: primaryModel, to: fallbackModel, reason: "quota" } });
+    expect(runChildProcess).toHaveBeenCalledTimes(2);
+  });
+
+  it("replays a resumed prompt on a copy of the pre-attempt history, not the failed prompt", async () => {
+    const { ctx } = fixture();
+    const dir = join(home, ".pi", "paperclips");
+    await mkdir(dir, { recursive: true });
+    const sessionId = join(dir, "existing.jsonl");
+    const history = `${JSON.stringify({ type: "session", id: "existing", cwd: home })}\n`;
+    await writeFile(sessionId, history);
+    ctx.runtime.sessionId = sessionId;
+    ctx.runtime.sessionParams = { sessionId, cwd: home };
+    runChildProcess.mockImplementationOnce(async (_id, _command, args) => {
+      await appendFile(flag(args, "--session"), "failed primary turn\n");
+      return processResult(failed("HTTP 503"));
+    });
+    runChildProcess.mockImplementationOnce(async (_id, _command, args) => {
+      expect(await readFile(flag(args, "--session"), "utf8")).toBe(history);
+      return processResult(success);
+    });
+
+    const result = await execute(ctx);
+
+    expect(runChildProcess).toHaveBeenCalledTimes(2);
+    const [primary, retry] = runChildProcess.mock.calls.map((call) => call[2]);
+    expect(flag(primary, "--session")).toBe(sessionId);
+    expect(flag(retry, "--session")).not.toBe(sessionId);
+    expect(retry.at(-1)).toBe(primary.at(-1));
+    expect(result).toMatchObject({ exitCode: 0, sessionId: flag(retry, "--session"), sessionParams: { cwd: home } });
+  });
+
+  it("does not retry a transient assistant error recovered by Pi before the terminal response", async () => {
+    const { ctx } = fixture();
+    const transient = JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "HTTP 503" } });
+    const stdout = [transient, JSON.stringify({ type: "auto_retry_end", success: true }), success].join("\n");
+    runChildProcess.mockResolvedValueOnce(processResult(stdout));
+    expect(await execute(ctx)).toMatchObject({ exitCode: 1, errorMessage: "HTTP 503", resultJson: { stdout, stderr: "" } });
+    expect(runChildProcess).toHaveBeenCalledTimes(1);
+  });
+});

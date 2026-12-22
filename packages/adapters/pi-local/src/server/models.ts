@@ -171,6 +171,7 @@ export async function discoverPiModelsCached(input: {
 
 export async function ensurePiModelConfiguredAndAvailable(input: {
   model?: unknown;
+  fallbackModel?: unknown;
   command?: unknown;
   cwd?: unknown;
   env?: unknown;
@@ -190,10 +191,13 @@ export async function ensurePiModelConfiguredAndAvailable(input: {
     throw new Error("Pi returned no models. Run `pi --list-models` and verify provider auth.");
   }
 
-  if (!models.some((entry) => entry.id === model)) {
-    throw new Error(
-      `Configured Pi model is unavailable: ${model}. ${models.length} models are available; list them with \`pi --list-models\`.`,
-    );
+  const fallbackModel = asString(input.fallbackModel, "").trim();
+  for (const [label, id] of [["model", model], ["fallback model", fallbackModel]]) {
+    if (id && !models.some((entry) => entry.id === id)) {
+      throw new Error(
+        `Configured Pi ${label} is unavailable: ${id}. ${models.length} models are available; list them with \`pi --list-models\`.`,
+      );
+    }
   }
 
   return models;

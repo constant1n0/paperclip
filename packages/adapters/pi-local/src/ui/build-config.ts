@@ -1,20 +1,30 @@
 import { buildAdapterEnvConfig, type CreateConfigValues } from "@paperclipai/adapter-utils";
+import { piLocalFallbackConfigFields } from "../config.js";
+
+export function usesNativePiRunner(v: Pick<CreateConfigValues, "runner" | "resolvedRunner">): boolean {
+  return v.runner === "paperclip"
+    || ((v.runner === undefined || v.runner === "auto") && v.resolvedRunner === "paperclip");
+}
 
 export function buildPiLocalConfig(v: CreateConfigValues): Record<string, unknown> {
   const ac: Record<string, unknown> = {};
   if (v.cwd) ac.cwd = v.cwd;
   if (v.instructionsFilePath) ac.instructionsFilePath = v.instructionsFilePath;
   if (v.model) ac.model = v.model;
-  const nativeSelected = v.runner === "paperclip"
-    || ((v.runner === undefined || v.runner === "auto") && v.resolvedRunner === "paperclip");
-  if (nativeSelected) {
+  if (usesNativePiRunner(v)) {
     const thinking = v.adapterSchemaValues?.piThinkingLevel ?? v.thinkingEffort;
     if (thinking) ac.piThinkingLevel = thinking;
     if (v.adapterSchemaValues?.acpxPermissionMode !== undefined) ac.acpxPermissionMode = v.adapterSchemaValues.acpxPermissionMode;
     if (v.paperclipRunnerLifecycleMode !== undefined) ac.lifecycleMode = v.paperclipRunnerLifecycleMode;
     if (v.paperclipRunnerIdleTimeoutMs !== undefined) ac.idleTimeoutMs = v.paperclipRunnerIdleTimeoutMs;
-  } else if (v.thinkingEffort) ac.thinking = v.thinkingEffort;
-  
+  } else {
+    if (v.thinkingEffort) ac.thinking = v.thinkingEffort;
+    for (const key of Object.keys(piLocalFallbackConfigFields)) {
+      const value = v.adapterSchemaValues?.[key];
+      if (typeof value === "string" && value.trim()) ac[key] = value.trim();
+    }
+  }
+
   // Pi sessions can run until the CLI exits naturally; keep timeout disabled (0)
   ac.timeoutSec = 0;
   ac.graceSec = 20;

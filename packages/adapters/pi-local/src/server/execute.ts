@@ -1,5 +1,6 @@
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
 import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -17,7 +18,6 @@ import {
   describeAdapterExecutionTarget,
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetLocalWorkspace,
-  ensureAdapterExecutionTargetFile,
   ensureAdapterExecutionTargetRuntimeCommandInstalled,
   prepareAdapterExecutionTargetRuntime,
   adapterExecutionTargetDuplexObservabilityRecorder,
@@ -26,7 +26,6 @@ import {
   resolveAdapterExecutionTargetTimeoutSec,
   resolveAdapterExecutionTargetCommandForLogs,
   runAdapterExecutionTargetProcess,
-  runAdapterExecutionTargetShellCommand,
   startAdapterExecutionTargetPaperclipBridge,
 } from "@paperclipai/adapter-utils/execution-target";
 import {
@@ -53,11 +52,20 @@ import {
   isPaperclipRecoveryWakePayload,
   DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
   DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE,
-  runChildProcess,
   sanitizeInheritedPaperclipEnv,
 } from "@paperclipai/adapter-utils/server-utils";
-import { shellQuote } from "@paperclipai/adapter-utils/ssh";
 import { isPiUnknownSessionError, parsePiJsonl, createPiJsonlParser } from "./parse.js";
+import { isRetryablePiProviderError } from "./provider-error.js";
+import {
+  buildRemoteSessionPath,
+  buildSessionPath,
+  copyPiSession,
+  discardPiSessionCopy,
+  ensurePiSessionFile,
+  ensureSessionsDir,
+  executionCwdsMatch,
+  readSavedSessionCwd,
+} from "./session-files.js";
 import { createPiStdoutCompactor, resolvePiStdoutLogMode } from "./stdout-compaction.js";
 import { ensurePiModelConfiguredAndAvailable } from "./models.js";
 import { preparePiRuntimeConfig } from "./runtime-config.js";
@@ -66,7 +74,6 @@ import { SANDBOX_INSTALL_COMMAND } from "../index.js";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 
-const PAPERCLIP_SESSIONS_DIR = path.join(os.homedir(), ".pi", "paperclips");
 const PI_AGENT_SKILLS_DIR = path.join(os.homedir(), ".pi", "agent", "skills");
 
 function firstNonEmptyLine(text: string): string {
@@ -149,83 +156,6 @@ function resolvePiBiller(env: Record<string, string>, provider: string | null): 
   return provider === "openai" ? inferOpenAiCompatibleBiller(env, "openai") ?? "unknown" : provider ?? "unknown";
 }
 
-async function ensureSessionsDir(): Promise<string> {
-  await fs.mkdir(PAPERCLIP_SESSIONS_DIR, { recursive: true });
-  return PAPERCLIP_SESSIONS_DIR;
-}
-
-function buildSessionPath(agentId: string, timestamp: string): string {
-  const safeTimestamp = timestamp.replace(/[:.]/g, "-");
-  return path.join(PAPERCLIP_SESSIONS_DIR, `${safeTimestamp}-${agentId}.jsonl`);
-}
-
-function buildRemoteSessionPath(sessionRootDir: string, agentId: string, timestamp: string): string {
-  const safeTimestamp = timestamp.replace(/[:.]/g, "-");
-  return path.posix.join(sessionRootDir, "sessions", `${safeTimestamp}-${agentId}.jsonl`);
-}
-
-function normalizeExecutionCwd(candidate: string, remote: boolean): string {
-  return remote ? path.posix.normalize(candidate) : path.resolve(candidate);
-}
-
-function executionCwdsMatch(saved: string, current: string, remote: boolean): boolean {
-  return normalizeExecutionCwd(saved, remote) === normalizeExecutionCwd(current, remote);
-}
-
-function readSessionHeaderCwd(raw: string): string | null {
-  const headerLine = raw
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find(Boolean);
-  if (!headerLine) return null;
-  try {
-    const parsed = JSON.parse(headerLine) as Record<string, unknown>;
-    if (parsed.type !== "session") return null;
-    const cwd = typeof parsed.cwd === "string" ? parsed.cwd.trim() : "";
-    return cwd.length > 0 ? cwd : null;
-  } catch {
-    return null;
-  }
-}
-
-async function readSavedSessionCwd(input: {
-  runId: string;
-  sessionPath: string;
-  executionTarget: ReturnType<typeof readAdapterExecutionTarget>;
-  cwd: string;
-  env: Record<string, string>;
-  timeoutSec: number;
-  graceSec: number;
-}): Promise<string | null> {
-  if (!input.sessionPath.trim()) return null;
-
-  if (!adapterExecutionTargetIsRemote(input.executionTarget)) {
-    try {
-      return readSessionHeaderCwd(await fs.readFile(input.sessionPath, "utf8"));
-    } catch {
-      return null;
-    }
-  }
-
-  try {
-    const sessionHeader = await runAdapterExecutionTargetShellCommand(
-      input.runId,
-      input.executionTarget,
-      `if [ -f ${shellQuote(input.sessionPath)} ]; then head -n 1 ${shellQuote(input.sessionPath)}; fi`,
-      {
-        cwd: input.cwd,
-        env: input.env,
-        timeoutSec: input.timeoutSec > 0 ? Math.min(input.timeoutSec, 15) : 15,
-        graceSec: input.graceSec,
-      },
-    );
-    if (sessionHeader.timedOut || (sessionHeader.exitCode ?? 0) !== 0) return null;
-    return readSessionHeaderCwd(sessionHeader.stdout);
-  } catch {
-    return null;
-  }
-}
-
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const providerStop = createProviderStoppedBoundary(ctx.onProviderStopped);
   const { runId, agent, runtime, config, context, onLog, onMeta, onSpawn, authToken } = ctx;
@@ -244,12 +174,13 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const hasCustomPromptTemplate = asString(config.promptTemplate, "").trim().length > 0;
   const command = asString(config.command, "pi");
   const model = asString(config.model, "").trim();
-  const thinking = asString(config.thinking, "").trim();
+  const fallbackModel = asString(config.fallbackModel, "").trim();
   const stdoutLogMode = resolvePiStdoutLogMode(config);
-
-  // Parse model into provider and model id
   const provider = parseModelProvider(model);
-  const modelId = parseModelId(model);
+  const primary = { model, provider, thinking: asString(config.thinking, "").trim() };
+  const fallback = fallbackModel && fallbackModel !== model
+    ? { model: fallbackModel, provider: parseModelProvider(fallbackModel), thinking: asString(config.fallbackThinking, "").trim() }
+    : null;
 
   const workspaceContext = parseObject(context.paperclipWorkspace);
   const workspaceCwd = asString(workspaceContext.cwd, "");
@@ -406,9 +337,13 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         timeoutSec,
       });
 
+      if (fallback && (!fallback.provider || !parseModelId(fallback.model))) {
+        throw new Error("Pi requires `adapterConfig.fallbackModel` in provider/model format.");
+      }
       if (!executionTargetIsRemote) {
         await ensurePiModelConfiguredAndAvailable({
           model,
+          fallbackModel,
           command,
           cwd,
           env: localRunEnv,
@@ -597,25 +532,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         );
       }
 
-      if (!canResumeSession) {
-        if (executionTargetIsRemote) {
-          await ensureAdapterExecutionTargetFile(runId, runtimeExecutionTarget, sessionPath, {
-            cwd,
-            env,
-            timeoutSec: 15,
-            graceSec: 5,
-            onLog,
-          });
-        } else {
-          try {
-            await fs.writeFile(sessionPath, "", { flag: "wx" });
-          } catch (err) {
-            if ((err as NodeJS.ErrnoException).code !== "EEXIST") {
-              throw err;
-            }
-          }
-        }
-      }
+      const sessionTarget = { runId, executionTarget: runtimeExecutionTarget ?? null, cwd, env, onLog };
+      if (!canResumeSession) await ensurePiSessionFile(sessionTarget, sessionPath);
 
       // Handle instructions file and build system prompt extension
       const instructionsFilePath = asString(config.instructionsFilePath, "").trim();
@@ -683,7 +601,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         return notes;
       })();
 
-      const buildArgs = (sessionFile: string, userPrompt: string): string[] => {
+      const buildArgs = (sessionFile: string, userPrompt: string, selection: typeof primary): string[] => {
         const args: string[] = [];
 
         // Use JSON mode for structured output with print mode (non-interactive)
@@ -693,15 +611,23 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         // Use --append-system-prompt to extend Pi's default system prompt
         args.push("--append-system-prompt", renderedSystemPromptExtension);
 
-        if (provider) args.push("--provider", provider);
-        if (modelId) args.push("--model", modelId);
-        if (thinking) args.push("--thinking", thinking);
+        const route = () => {
+          const modelId = parseModelId(selection.model);
+          if (selection.provider) args.push("--provider", selection.provider);
+          if (modelId) args.push("--model", modelId);
+          if (selection.thinking) args.push("--thinking", selection.thinking);
+        };
+        if (selection === primary) route();
 
         args.push("--tools", "read,bash,edit,write,grep,find,ls");
-        args.push("--session", sessionFile);
+        if (selection === primary) args.push("--session", sessionFile);
         args.push("--skill", remoteSkillsDir ?? PI_AGENT_SKILLS_DIR);
 
         if (extraArgs.length > 0) args.push(...extraArgs);
+        if (selection !== primary) {
+          route();
+          args.push("--session", sessionFile);
+        }
         args.push("--extension", attributionExtensionPath);
 
         // Add the user prompt as the last argument
@@ -710,8 +636,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         return args;
       };
 
-      const runAttempt = async (sessionFile: string) => {
-        const attemptResumedSession = canResumeSession && sessionFile === sessionPath;
+      const preparePrompt = async (attemptResumedSession: boolean) => {
         await hydrateFreshSessionHandoff(ctx, { resumedSession: attemptResumedSession });
         const attemptSections = selectPaperclipPromptSections(context, {
           resumedSession: attemptResumedSession,
@@ -747,7 +672,16 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           sessionHandoffChars: sessionHandoffNote.length,
           heartbeatPromptChars: attemptRenderedHeartbeatPrompt.length,
         };
-        const args = buildArgs(sessionFile, userPrompt);
+        return { userPrompt, promptMetrics };
+      };
+
+      const runAttempt = async (
+        sessionFile: string,
+        { userPrompt, promptMetrics }: Awaited<ReturnType<typeof preparePrompt>>,
+        selection = primary,
+      ) => {
+        const { model, provider } = selection;
+        const args = buildArgs(sessionFile, userPrompt, selection);
         if (onMeta) {
           await onMeta({
             adapterType: "pi_local",
@@ -826,17 +760,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           parsed.usage = retained.usage;
           parsed.sawAgentEnd = retained.sawAgentEnd;
         }
-        return { proc, rawStderr: proc.stderr, parsed };
+        return { proc, parsed, sessionFile, model, provider };
       };
 
       const toResult = (
-        attempt: {
-          proc: { exitCode: number | null; signal: string | null; timedOut: boolean; stdout: string; stderr: string; errorCode?: string | null };
-          rawStderr: string;
-          parsed: ReturnType<typeof parsePiJsonl>;
-        },
+        attempt: Awaited<ReturnType<typeof runAttempt>>,
         clearSessionOnMissingSession = false,
       ): AdapterExecutionResult => {
+        const { model, provider } = attempt;
         if (attempt.proc.timedOut) {
           return {
             exitCode: attempt.proc.exitCode,
@@ -849,7 +780,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           };
         }
 
-        const resolvedSessionId = clearSessionOnMissingSession ? null : sessionPath;
+        const resolvedSessionId = clearSessionOnMissingSession ? null : attempt.sessionFile;
         const resolvedSessionParams = resolvedSessionId
           ? {
               sessionId: resolvedSessionId,
@@ -869,7 +800,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         const rawExitCode = attempt.proc.exitCode;
         const parsedError = attempt.parsed.errors.find((error) => error.trim().length > 0) ?? "";
         const effectiveExitCode = (rawExitCode ?? 0) === 0 && parsedError ? 1 : rawExitCode;
-        const fallbackErrorMessage = parsedError || stderrLine || `Pi exited with code ${rawExitCode ?? -1}`;
+        const processError = parsedError || stderrLine || `Pi exited with code ${rawExitCode ?? -1}`;
 
         return {
           exitCode: effectiveExitCode,
@@ -877,7 +808,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           timedOut: false,
           usageComplete: attempt.parsed.sawAgentEnd,
         usageBasis: "per_run",
-          errorMessage: (effectiveExitCode ?? 0) === 0 ? null : fallbackErrorMessage,
+          errorMessage: (effectiveExitCode ?? 0) === 0 ? null : processError,
           // Forward the transport-level error code from the run-disposition seam.
           // A lost duplex control channel surfaces the typed `duplex_channel_lost`
           // code; every other result carries no code here.
@@ -904,44 +835,76 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         };
       };
 
-      const initial = await runAttempt(sessionPath);
-      const initialFailed =
-        !initial.proc.timedOut && ((initial.proc.exitCode ?? 0) !== 0 || initial.parsed.errors.length > 0);
-
-      if (
-        canResumeSession &&
-        initialFailed &&
-        isPiUnknownSessionError(initial.proc.stdout, initial.rawStderr)
-      ) {
-        await onLog(
-          "stdout",
-          `[paperclip] Pi session "${runtimeSessionId}" is unavailable; retrying with a fresh session.\n`,
-        );
-        const newSessionPath = executionTargetIsRemote && remoteSessionRootDir
-          ? buildRemoteSessionPath(remoteSessionRootDir, agent.id, new Date().toISOString())
-          : buildSessionPath(agent.id, new Date().toISOString());
-        if (executionTargetIsRemote) {
-          await ensureAdapterExecutionTargetFile(runId, executionTarget, newSessionPath, {
-            cwd,
-            env,
-            timeoutSec: 15,
-            graceSec: 5,
-            onLog,
-          });
-        } else {
-          try {
-            await fs.writeFile(newSessionPath, "", { flag: "wx" });
-          } catch (err) {
-            if ((err as NodeJS.ErrnoException).code !== "EEXIST") {
-              throw err;
-            }
-          }
+      const newSessionPath = (stamp: string) => executionTargetIsRemote && remoteSessionRootDir
+        ? buildRemoteSessionPath(remoteSessionRootDir, agent.id, stamp)
+        : buildSessionPath(agent.id, stamp);
+      const prompt = await preparePrompt(canResumeSession);
+      // The duplex bridge has a one-shot terminal latch. Reusing it for a
+      // second process could mask a channel loss during that process.
+      const fallbackPath = fallback && !paperclipBridge?.settleRunDisposition
+        ? newSessionPath(`${new Date().toISOString()}-${randomUUID()}`)
+        : null;
+      let unusedSnapshot: string | null = null;
+      if (fallbackPath && canResumeSession) {
+        try {
+          await copyPiSession(sessionTarget, sessionPath, fallbackPath);
+          unusedSnapshot = fallbackPath;
+        } catch {
+          await onLog("stderr", "[paperclip] Could not copy the existing Pi session; model fallback is disabled for this run.\n");
         }
-        const retry = await runAttempt(newSessionPath);
-        return toResult(retry, true);
       }
 
-      return toResult(initial);
+      try {
+        const initial = await runAttempt(sessionPath, prompt);
+        const initialFailed =
+          !initial.proc.timedOut && ((initial.proc.exitCode ?? 0) !== 0 || initial.parsed.errors.length > 0);
+
+        if (
+          canResumeSession &&
+          initialFailed &&
+          isPiUnknownSessionError(initial.proc.stdout, initial.proc.stderr)
+        ) {
+          await onLog(
+            "stdout",
+            `[paperclip] Pi session "${runtimeSessionId}" is unavailable; retrying with a fresh session.\n`,
+          );
+          const freshPath = newSessionPath(new Date().toISOString());
+          await ensurePiSessionFile({ ...sessionTarget, executionTarget }, freshPath);
+          return toResult(await runAttempt(freshPath, await preparePrompt(false)), true);
+        }
+
+        const failure = initial.parsed.terminalError;
+        if (fallback && paperclipBridge?.settleRunDisposition && initialFailed && failure && isRetryablePiProviderError(failure.category)) {
+          await onLog("stderr", "[paperclip] Pi model fallback is not available on the duplex bridge.\n");
+        }
+        if (!fallback || !fallbackPath || !initialFailed || !failure || !isRetryablePiProviderError(failure.category)
+          || initial.proc.exitCode === null || initial.proc.signal || initial.proc.errorCode || ctx.signal?.aborted
+          || (canResumeSession && !unusedSnapshot)) {
+          return toResult(initial);
+        }
+
+        if (!canResumeSession) await ensurePiSessionFile(sessionTarget, fallbackPath);
+        if (ctx.signal?.aborted) return toResult(initial);
+        const fallbackUsed = { from: model, to: fallback.model, reason: failure.category };
+        await onLog("stdout", `[paperclip] Pi model fallback: ${model} → ${fallback.model} (${failure.category}); retrying once.\n`);
+        unusedSnapshot = null; // The retry transcript is now the session to persist.
+        const retry = await runAttempt(fallbackPath, prompt, fallback).catch((error: unknown) => {
+          throw new Error(`Pi fallback failed: ${error instanceof Error ? error.message : String(error)}; primary failed: ${failure.message}`, { cause: error });
+        });
+        const result = toResult(retry);
+        result.resultJson = { ...result.resultJson, fallbackUsed };
+        if (result.timedOut || result.signal || result.exitCode !== 0 || result.errorCode) {
+          const detail = result.errorMessage || (result.signal ? `Pi stopped with signal ${result.signal}` : `Pi exited with code ${result.exitCode ?? -1}`);
+          result.errorMessage = `Pi fallback failed: ${detail}; primary failed: ${failure.message}`;
+        }
+        return result;
+      } finally {
+        if (unusedSnapshot) {
+          await discardPiSessionCopy(sessionTarget, unusedSnapshot).catch(() =>
+            onLog("stderr", "[paperclip] Could not discard the unused Pi session copy.\n"),
+          );
+        }
+      }
     } finally {
       try {
         await providerStop.collectBeforeRestore();

@@ -34,7 +34,7 @@ describe("pi models", () => {
     ).rejects.toThrow();
   });
 
-  it("does not embed the model catalogue when the configured model is unavailable", async () => {
+  it("validates primary and fallback IDs against the same discovered model catalogue", async () => {
     const directory = await mkdtemp(join(tmpdir(), "paperclip-pi-models-"));
     const command = join(directory, "pi");
     const modelIds = Array.from({ length: 13 }, (_, index) => `provider/model-${index}`);
@@ -58,6 +58,14 @@ describe("pi models", () => {
       ).rejects.toMatchObject({
         message:
           "Configured Pi model is unavailable: provider/missing. 13 models are available; list them with `pi --list-models`.",
+      });
+      await expect(
+        ensurePiModelConfiguredAndAvailable({ command, model: "provider/model-0", fallbackModel: "provider/model-1" }),
+      ).resolves.toHaveLength(13);
+      await expect(
+        ensurePiModelConfiguredAndAvailable({ command, model: "provider/model-0", fallbackModel: "provider/missing" }),
+      ).rejects.toMatchObject({
+        message: "Configured Pi fallback model is unavailable: provider/missing. 13 models are available; list them with `pi --list-models`.",
       });
     } finally {
       await rm(directory, { recursive: true, force: true });
