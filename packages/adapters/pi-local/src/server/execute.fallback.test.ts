@@ -44,12 +44,16 @@ vi.mock("./models.js", async (importOriginal) => {
 
 vi.mock("./session-files.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./session-files.js")>();
-  return { ...actual, ensurePiSessionFile: vi.fn(actual.ensurePiSessionFile) };
+  return {
+    ...actual,
+    ensurePiSessionFile: vi.fn(actual.ensurePiSessionFile),
+    discardPiSessionCopy: vi.fn(actual.discardPiSessionCopy),
+  };
 });
 
 import { execute } from "./execute.js";
 import { ensurePiModelConfiguredAndAvailable, resetPiModelsCacheForTests } from "./models.js";
-import { ensurePiSessionFile } from "./session-files.js";
+import { discardPiSessionCopy, ensurePiSessionFile } from "./session-files.js";
 
 const primaryModel = "primary/model";
 const fallbackModel = "backup/group/model";
@@ -225,6 +229,24 @@ describe("pi-local terminal provider fallback", () => {
     }
   });
 
+  it("runs the primary even if the missing-backup catalog warning cannot be logged", async () => {
+    const { ctx } = fixture();
+    const onLog = vi.fn<AdapterExecutionContext["onLog"]>(async (stream, chunk) => {
+      if (stream === "stderr" && chunk.includes("fallback model is unavailable")) throw new Error("log sink unavailable");
+    });
+    ctx.onLog = onLog;
+    vi.mocked(ensurePiModelConfiguredAndAvailable).mockResolvedValueOnce([{ id: primaryModel, label: primaryModel }]);
+    const stdout = failed("HTTP 503");
+    runChildProcess.mockResolvedValueOnce(processResult(stdout, "primary stderr"));
+
+    const result = await execute(ctx);
+
+    expect(onLog).toHaveBeenCalledWith("stderr", expect.stringContaining(fallbackModel));
+    expect(runChildProcess).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ exitCode: 1, errorMessage: "HTTP 503", model: primaryModel });
+    expect(result.resultJson).toEqual({ stdout, stderr: "primary stderr" });
+  });
+
   it("rejects a bare fallback model before local discovery or provider execution", async () => {
     const { ctx, logs } = fixture({ fallbackModel: "deepseek-v4-flash" });
     const discover = vi.mocked(ensurePiModelConfiguredAndAvailable).mockClear();
@@ -325,6 +347,59 @@ describe("pi-local terminal provider fallback", () => {
     expect(flag(retry, "--session")).not.toBe(sessionId);
     expect(retry.at(-1)).toBe(primary.at(-1));
     expect(result).toMatchObject({ exitCode: 0, sessionId: flag(retry, "--session"), sessionParams: { cwd: home } });
+  });
+
+  it("does not spawn the fallback when cancellation arrives during the retry announcement", async () => {
+    const { ctx } = fixture();
+    const cancellation = new AbortController();
+    ctx.signal = cancellation.signal;
+    ctx.onLog = async (_stream, chunk) => {
+      if (chunk.includes("retrying once")) {
+        await Promise.resolve();
+        cancellation.abort();
+      }
+    };
+    const stdout = failed("HTTP 503");
+    runChildProcess.mockResolvedValueOnce(processResult(stdout, "primary stderr"));
+    runChildProcess.mockResolvedValueOnce(processResult(success));
+
+    const result = await execute(ctx);
+
+    expect(cancellation.signal.aborted).toBe(true);
+    expect(runChildProcess).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ exitCode: 1, errorMessage: "HTTP 503", model: primaryModel });
+    expect(result.resultJson).toEqual({ stdout, stderr: "primary stderr" });
+  });
+
+  it("keeps the successful primary result when both snapshot discard and its warning fail", async () => {
+    const { ctx } = fixture();
+    const dir = join(home, ".pi", "paperclips");
+    await mkdir(dir, { recursive: true });
+    const sessionId = join(dir, "snapshot-cleanup.jsonl");
+    await writeFile(sessionId, `${JSON.stringify({ type: "session", id: "snapshot-cleanup", cwd: home })}\n`);
+    ctx.runtime.sessionId = sessionId;
+    ctx.runtime.sessionParams = { sessionId, cwd: home };
+    const onLog = vi.fn<AdapterExecutionContext["onLog"]>(async (stream, chunk) => {
+      if (stream === "stderr" && chunk.includes("Could not discard the unused Pi session copy")) {
+        throw new Error("log sink unavailable");
+      }
+    });
+    ctx.onLog = onLog;
+    const discard = vi.mocked(discardPiSessionCopy);
+    discard.mockClear().mockRejectedValueOnce(new Error("snapshot unlink failed"));
+    runChildProcess.mockResolvedValueOnce(processResult(success));
+
+    try {
+      const result = await execute(ctx);
+
+      expect(discard).toHaveBeenCalledTimes(1);
+      expect(onLog).toHaveBeenCalledWith("stderr", expect.stringContaining("Could not discard the unused Pi session copy"));
+      expect(runChildProcess).toHaveBeenCalledTimes(1);
+      expect(result).toMatchObject({ exitCode: 0, errorMessage: null, model: primaryModel, sessionId });
+      expect(result.resultJson).toEqual({ stdout: success, stderr: "" });
+    } finally {
+      discard.mockReset();
+    }
   });
 
   it("succeeds when the fallback answers after Pi recovers from a transient 503", async () => {

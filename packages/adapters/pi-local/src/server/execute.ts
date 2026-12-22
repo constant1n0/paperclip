@@ -77,6 +77,14 @@ const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 
 const PI_AGENT_SKILLS_DIR = path.join(os.homedir(), ".pi", "agent", "skills");
 
+async function warnAboutPiFallback(onLog: AdapterExecutionContext["onLog"], message: string) {
+  try {
+    await onLog("stderr", message);
+  } catch {
+    // These warnings must not prevent the primary result from being returned.
+  }
+}
+
 function firstNonEmptyLine(text: string): string {
   return (
     text
@@ -353,8 +361,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           env: localRunEnv,
         });
         if (fallback && !available.some((entry) => entry.id === fallbackModel)) {
-          await onLog("stderr", `[paperclip] Configured Pi fallback model is unavailable: ${fallbackModel}. Continuing without fallback.\n`);
           fallback = null;
+          await warnAboutPiFallback(onLog, `[paperclip] Configured Pi fallback model is unavailable: ${fallbackModel}. Continuing without fallback.\n`);
         }
       }
     } catch (err) {
@@ -925,6 +933,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         if (ctx.signal?.aborted) return toResult(primaryAttempt, recoveredSession);
         const fallbackUsed = { from: model, to: fallback.model, reason: failure.category };
         await onLog("stdout", `[paperclip] Pi model fallback: ${model} → ${fallback.model} (${failure.category}); retrying once.\n`);
+        if (ctx.signal?.aborted) return toResult(primaryAttempt, recoveredSession);
         if (resumedPrimary) unusedSnapshot = null; // The retry transcript is now the session to persist.
         const retry = await runAttempt(retryPath, prompt, fallback).catch((error: unknown) => {
           throw new Error(`Pi fallback failed: ${error instanceof Error ? error.message : String(error)}; primary failed: ${failure.message}`, { cause: error });
@@ -939,7 +948,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       } finally {
         if (unusedSnapshot) {
           await discardPiSessionCopy(sessionTarget, unusedSnapshot).catch(() =>
-            onLog("stderr", "[paperclip] Could not discard the unused Pi session copy.\n"),
+            warnAboutPiFallback(onLog, "[paperclip] Could not discard the unused Pi session copy.\n"),
           );
         }
       }
