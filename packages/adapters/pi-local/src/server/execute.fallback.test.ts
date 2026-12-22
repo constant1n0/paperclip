@@ -1,4 +1,4 @@
-import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AdapterExecutionContext } from "@paperclipai/adapter-utils";
@@ -518,4 +518,51 @@ describe("pi-local terminal provider fallback", () => {
     expect(await execute(ctx)).toMatchObject({ exitCode: 1, errorMessage: "HTTP 503", resultJson: { stdout, stderr: "" } });
     expect(runChildProcess).toHaveBeenCalledTimes(1);
   });
+
+  it.each([[false, false], [false, true], [true, false], [true, true]])(
+    "preserves the right transcript (stale recovery=%s, cancellation in fallback onMeta=%s)", async (recover, cancel) => {
+      const { ctx } = fixture();
+      const dir = join(home, ".pi", "paperclips");
+      await mkdir(dir, { recursive: true });
+      const saved = join(dir, `snapshot-owner-${recover}-${cancel}.jsonl`);
+      const history = JSON.stringify({ type: "session", id: "snapshot-owner", cwd: home }) + "\n";
+      await writeFile(saved, history);
+      ctx.runtime.sessionId = saved;
+      ctx.runtime.sessionParams = { sessionId: saved, cwd: home };
+      const abort = new AbortController();
+      ctx.signal = abort.signal;
+      let retryPath: string | undefined;
+      ctx.onMeta = async ({ commandArgs }) => {
+        if (!commandArgs || !commandArgs.includes("backup")) return;
+        retryPath = flag(commandArgs, "--session");
+        await Promise.resolve();
+        if (cancel) abort.abort();
+      };
+      const copy = vi.mocked(copyPiSession).mockClear();
+      if (recover) runChildProcess.mockResolvedValueOnce({ ...processResult("", "unknown session id"), exitCode: 1 });
+      const failedStdout = failed("HTTP 503");
+      runChildProcess.mockResolvedValueOnce(processResult(failedStdout));
+      runChildProcess.mockImplementationOnce(async (_id, _cmd, argv) => {
+        const path = flag(argv, "--session");
+        expect(await readFile(path, "utf8")).toBe(recover ? "" : history);
+        await appendFile(path, "backup turn\n");
+        return processResult(success);
+      });
+      const result = await execute(ctx);
+      expect(runChildProcess).toHaveBeenCalledTimes(1 + Number(recover) + Number(!cancel));
+      expect(await readFile(saved, "utf8")).toBe(history);
+      expect(copy).toHaveBeenCalledTimes(1);
+      const snapshot = copy.mock.calls[0][2];
+      expect(retryPath).toBeDefined();
+      if (recover) expect(retryPath).not.toBe(snapshot);
+      else expect(retryPath).toBe(snapshot);
+      if (recover || cancel) await expect(stat(snapshot)).rejects.toMatchObject({ code: "ENOENT" });
+      if (cancel) {
+        expect(result).toMatchObject({ exitCode: 1, errorMessage: "HTTP 503", sessionId: recover ? null : saved, clearSession: recover });
+        expect(result.resultJson).not.toHaveProperty("fallbackUsed");
+      } else {
+        expect(result).toMatchObject({ exitCode: 0, sessionId: retryPath, clearSession: false, resultJson: { fallbackUsed: { to: fallbackModel } } });
+        expect(await readFile(retryPath!, "utf8")).toContain("backup turn\n");
+      }
+    });
 });
