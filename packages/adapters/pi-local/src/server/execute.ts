@@ -747,12 +747,30 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         };
 
         const consumeAccounting = createPiJsonlParser();
+        const onUsage = ctx.onUsage;
         let hasAccounting = false;
-        const accountingLog = createUsageCheckpointLog(bufferedOnLog, ctx.onUsage ?? (async () => {}), stdout => {
-          hasAccounting = true;
-          const parsed = consumeAccounting(stdout);
-          return { usage: parsed.usage, costUsd: parsed.usage.costUsd, usageBasis: "per_run", provider, biller: resolvePiBiller(runtimeEnv, provider), billingType: "unknown", model, complete: parsed.sawAgentEnd };
-        });
+        let emittedCheckpoint = false;
+        let closingUsage: ReturnType<typeof consumeAccounting> | undefined;
+        const accountingLog = createUsageCheckpointLog(
+          async (stream, chunk) => {
+            if (!closingUsage) await bufferedOnLog(stream, chunk);
+          },
+          async checkpoint => {
+            if (!onUsage) return;
+            await onUsage(checkpoint);
+            emittedCheckpoint = true;
+          },
+          stdout => {
+            hasAccounting = true;
+            const parsed = closingUsage ?? consumeAccounting(stdout);
+            return {
+              usage: parsed.usage, costUsd: parsed.usage.costUsd, usageBasis: "per_run",
+              provider, biller: resolvePiBiller(runtimeEnv, provider), billingType: "unknown", model,
+              complete: parsed.sawAgentEnd,
+              ...(closingUsage && parsed.usage.costUsd === null ? { costStatus: "unpriced" as const } : {}),
+            };
+          },
+        );
         if (selection !== primary) {
           if (ctx.signal?.aborted) throw fallbackCancelled;
           if (unusedSnapshot === sessionFile) unusedSnapshot = null; // The dispatched retry owns this transcript.
@@ -787,6 +805,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           const retained = consumeAccounting("");
           parsed.usage = retained.usage;
           parsed.sawAgentEnd = retained.sawAgentEnd;
+        }
+        if (selection !== primary && onUsage && !emittedCheckpoint) {
+          // Register the fallback's slot before the server applies the final result.
+          // The internal record triggers the same logger (and attempt ID) without
+          // echoing anything to stdout or inventing a provider terminal event.
+          closingUsage = parsed;
+          await accountingLog("stdout", '{"type":"usage"}\n');
+          await accountingLog.flush();
         }
         return { proc, parsed, sessionFile, model, provider };
       };
@@ -945,7 +971,20 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         });
         if (!retry) return toResult(primaryAttempt, recoveredSession);
         const result = toResult(retry, false, "terminal");
-        result.resultJson = { ...result.resultJson, fallbackUsed };
+        const modelUsageEntry = ({ cachedInputTokens, ...usage }: typeof primaryAttempt.parsed.usage) => ({
+          ...usage,
+          cacheReadInputTokens: cachedInputTokens,
+        });
+        // The receipt recorder adds the primary checkpoint at finalization.
+        // Leave the top-level result scoped to the fallback to avoid counting the primary twice.
+        result.resultJson = {
+          ...result.resultJson,
+          fallbackUsed,
+          modelUsage: {
+            [primaryAttempt.model]: modelUsageEntry(primaryAttempt.parsed.usage),
+            [retry.model]: modelUsageEntry(retry.parsed.usage),
+          },
+        };
         if (result.timedOut || result.signal || result.exitCode !== 0 || result.errorCode) {
           const detail = result.errorMessage || (result.signal ? `Pi stopped with signal ${result.signal}` : `Pi exited with code ${result.exitCode ?? -1}`);
           result.errorMessage = `Pi fallback failed: ${detail}; primary failed: ${failure.message}`;

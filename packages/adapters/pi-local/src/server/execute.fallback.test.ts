@@ -286,13 +286,24 @@ describe("pi-local terminal provider fallback", () => {
     expect(warning?.[1]).not.toContain(vi.mocked(ensurePiSessionFile).mock.calls.at(-1)![1]);
   });
 
-  it("preserves the base primary argv when fallbackModel is unset", async () => {
+  it("preserves the base primary argv and accounting when fallbackModel is unset", async () => {
     const { ctx } = fixture({ fallbackModel: undefined, extraArgs: ["--no-extensions"] });
-    runChildProcess.mockResolvedValueOnce(processResult(success));
+    const onUsage = vi.fn<NonNullable<AdapterExecutionContext["onUsage"]>>(async () => {});
+    ctx.onUsage = onUsage;
+    const stdout = assistantEvents({
+      stopReason: "stop",
+      usage: { input: 50, output: 5, cacheRead: 2, cost: { total: 0.02 } },
+    });
+    runChildProcess.mockResolvedValueOnce(processResult(stdout));
 
     const result = await execute(ctx);
 
-    expect(result).toMatchObject({ exitCode: 0, errorMessage: null });
+    expect(result).toMatchObject({
+      exitCode: 0, errorMessage: null, provider: "primary", model: primaryModel, usageBasis: "per_run",
+      usage: { inputTokens: 50, outputTokens: 5, cachedInputTokens: 2 }, costUsd: 0.02,
+    });
+    expect(result.resultJson).toEqual({ stdout, stderr: "" });
+    expect(onUsage).not.toHaveBeenCalled();
     expect(runChildProcess).toHaveBeenCalledTimes(1);
     expect(runChildProcess.mock.calls[0][2]).toEqual([
       "--mode", "json", "-p",
@@ -307,6 +318,80 @@ describe("pi-local terminal provider fallback", () => {
       "--extension", expect.stringMatching(/[/\\]openrouter-attribution\.mjs$/),
       "Do the task.",
     ]);
+  });
+
+  it.each([
+    { name: "success", streamFallback: true, exitCode: 0, timedOut: false, errorMessage: null },
+    { name: "success without a streamed fallback checkpoint", streamFallback: false, exitCode: 0, timedOut: false, errorMessage: null },
+    { name: "provider error", streamFallback: true, exitCode: 1, timedOut: false, errorMessage: "Pi fallback failed: HTTP 429; primary failed: HTTP 503" },
+    { name: "timeout", streamFallback: true, exitCode: 124, timedOut: true, errorMessage: "Pi fallback failed: Timed out after 60s; primary failed: HTTP 503" },
+    { name: "silent timeout", streamFallback: false, silent: true, exitCode: 124, timedOut: true, errorMessage: "Pi fallback failed: Timed out after 60s; primary failed: HTTP 503" },
+  ])("returns only fallback totals and status, with both models in metadata: $name", async ({
+    streamFallback, silent, exitCode, timedOut, errorMessage,
+  }) => {
+    const { ctx, logs } = fixture({ timeoutSec: 60 });
+    const onUsage = vi.fn<NonNullable<AdapterExecutionContext["onUsage"]>>(async () => {});
+    ctx.onUsage = onUsage;
+    const primaryStdout = failed("HTTP 503", {
+      usage: { input: 1000, output: 10, cacheRead: 20, cost: { total: 0.4 } },
+    });
+    const fallbackUsage = { input: 50, output: 5, cacheRead: 2, cost: { total: 0.02 } };
+    const fallbackStdout = silent ? "" : exitCode === 1
+      ? failed("HTTP 429", { usage: fallbackUsage })
+      : assistantEvents({ stopReason: "stop", usage: fallbackUsage });
+    const totals = silent
+      ? { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 }
+      : { inputTokens: 50, outputTokens: 5, cachedInputTokens: 2 };
+    const costUsd = silent ? null : 0.02;
+    runChildProcess.mockImplementationOnce(async (_id, _command, _args, { onLog }) => {
+      await onLog("stdout", primaryStdout + "\n");
+      return processResult(primaryStdout, "primary stderr");
+    });
+    runChildProcess.mockImplementationOnce(async (_id, _command, _args, { onLog }) => {
+      if (streamFallback) await onLog("stdout", fallbackStdout + "\n");
+      const proc = processResult(fallbackStdout, "fallback stderr");
+      return timedOut ? { ...proc, exitCode: 124, timedOut: true } : proc;
+    });
+
+    const result = await execute(ctx);
+
+    expect(runChildProcess).toHaveBeenCalledTimes(2);
+    expect(result).toMatchObject({
+      exitCode, signal: null, timedOut, errorMessage, provider: "backup", model: fallbackModel,
+      usageBasis: "per_run", usageComplete: !silent, costUsd,
+    });
+    expect(result.usage).toEqual({ ...totals, ...(timedOut ? { costUsd } : {}) });
+
+    // The final result replaces the fallback checkpoint; it must not include
+    // counters that the receipt recorder already has under the primary ID.
+    expect(onUsage).toHaveBeenCalledTimes(2);
+    const [primaryCheckpoint, fallbackCheckpoint] = onUsage.mock.calls.map(([checkpoint]) => checkpoint);
+    const attemptId = expect.stringMatching(/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i);
+    expect(primaryCheckpoint).toMatchObject({
+      attemptId, model: primaryModel, costUsd: 0.4, complete: true,
+      usage: { inputTokens: 1000, outputTokens: 10, cachedInputTokens: 20 },
+    });
+    expect(fallbackCheckpoint).toMatchObject({
+      attemptId, model: fallbackModel, costUsd, complete: !silent, usage: totals,
+    });
+    expect(fallbackCheckpoint.attemptId).not.toBe(primaryCheckpoint.attemptId);
+    if (!streamFallback) {
+      expect(logs).toEqual([
+        ...primaryStdout.split("\n").map(line => ["stdout", line + "\n"]),
+        ["stdout", `[paperclip] Pi model fallback: ${primaryModel} → ${fallbackModel} (provider_unavailable); retrying once.\n`],
+      ]);
+    }
+    expect(result.resultJson).toEqual({
+      ...(timedOut ? {} : { stdout: fallbackStdout, stderr: "fallback stderr" }),
+      fallbackUsed: { from: primaryModel, to: fallbackModel, reason: "provider_unavailable" },
+      modelUsage: {
+        [primaryModel]: { inputTokens: 1000, outputTokens: 10, cacheReadInputTokens: 20, costUsd: 0.4 },
+        [fallbackModel]: {
+          inputTokens: totals.inputTokens, outputTokens: totals.outputTokens,
+          cacheReadInputTokens: totals.cachedInputTokens, costUsd,
+        },
+      },
+    });
   });
 
   it("reports both failure reasons and never retries the fallback itself", async () => {
