@@ -8,7 +8,7 @@ import { agents, budgetPolicies, budgetReservations, companies, costEvents, crea
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { computeObservedSpend, flushBudgetEvaluationWork } from "../services/budgets.js";
 import { accountRunCost } from "../services/run-cost-accounting.js";
-import { createRunUsageRecorder, replayUsageReceipts, type UsageReceiptEnvelope } from "../services/usage-receipts.js";
+import { createRunUsageRecorder, readAcceptedRunUsageCheckpoint, replayUsageReceipts, type UsageReceiptEnvelope } from "../services/usage-receipts.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("live budget exposure across recorder attempts", () => {
@@ -25,10 +25,10 @@ const support = await getEmbeddedPostgresTestSupport();
   });
   afterAll(async () => { await database?.cleanup(); });
 
-  async function fixture(rejectedZero = true) {
+  async function fixture(rejectedZero = true, adapterType = "codex_local") {
     const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Live attempts", issuePrefix: "LAT" });
-    await db.insert(agents).values({ id: agentId, companyId, name: "Provider", adapterType: "codex_local" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Provider", adapterType });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running" });
     const [policy] = await db.insert(budgetPolicies).values({ companyId, scopeType: "agent", scopeId: agentId,
       metric: "billed_cents", windowKind: "lifetime", amount: 100, notifyEnabled: false }).returning();
@@ -40,7 +40,7 @@ const support = await getEmbeddedPostgresTestSupport();
       const value = Reflect.get(target, property);
       return typeof value === "function" ? value.bind(target) : value;
     } }) as Db;
-    const recorder = await createRunUsageRecorder(proxy, { companyId, runId, adapterType: "codex_local" }, directory);
+    const recorder = await createRunUsageRecorder(proxy, { companyId, runId, adapterType }, directory);
     const identity = { usageBasis: "per_run" as const, provider: "openai", biller: "openai",
       billingType: "metered_api" as const, model: "gpt-6.1-sol" };
     if (rejectedZero) await recorder.capture({ ...identity, attemptId: randomUUID(), complete: true,
@@ -72,6 +72,41 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await db.select().from(costEvents)).toHaveLength(1);
     await flushBudgetEvaluationWork(db, { companyId: f.companyId });
     expect((await db.select().from(agents).where(eq(agents.id, f.agentId)))[0].lifecycleHolds).not.toContain("budget");
+  });
+
+  it("finalizes a metered pi fallback without streamed usage while retaining the primary attempt", async () => {
+    const { recorder, companyId, runId } = await fixture(false, "pi_local");
+    const metered = { usageBasis: "per_run", billingType: "metered_api", costStatus: "reported" } as const;
+    const primary = {
+      ...metered, attemptId: randomUUID(), provider: "qwen-token-plan-individual", model: "qwen3.6-plus", complete: true,
+      usage: { inputTokens: 11, outputTokens: 7, cachedInputTokens: 2 }, costUsd: 0.125,
+    };
+    const fallbackAttemptId = randomUUID();
+    const fallback = {
+      ...metered, provider: "nan", model: "deepseek-v4-flash",
+      usage: { inputTokens: 23, outputTokens: 13, cachedInputTokens: 4 }, costUsd: 0.25,
+    };
+    const expected = {
+      complete: true, costUsd: 0.375, costUsdExact: "0.375000000", costStatus: "reported",
+      usage: { inputTokens: 34, outputTokens: 20, cachedInputTokens: 6 },
+    };
+
+    await recorder.capture(primary);
+    // Pre-fix regression: omitting this closing checkpoint made complete()
+    // return only the fallback's 23 input, 13 output, and 4 cached tokens and $0.25.
+    await recorder.capture({
+      ...metered, attemptId: fallbackAttemptId, provider: fallback.provider, model: fallback.model,
+      complete: false, usage: { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 }, costUsd: 0,
+    });
+    const finalReceipt = await recorder.complete({ ...fallback, exitCode: 0, signal: null, timedOut: false, usageComplete: true });
+    expect(finalReceipt).toMatchObject(expected);
+    expect(await readAcceptedRunUsageCheckpoint(db, { companyId, runId })).toMatchObject(expected);
+
+    // Replacing either slot with its expected final snapshot must leave the
+    // aggregate unchanged. This checks each slot through the recorder API.
+    expect(await recorder.capture(primary), "primary attempt remains unchanged").toMatchObject(expected);
+    expect(await recorder.capture({ ...fallback, attemptId: fallbackAttemptId, complete: true }),
+      "fallback attempt contains its final result").toMatchObject(expected);
   });
 
   it("replays the fsynced per-attempt exposure after a failed database write", async () => {
