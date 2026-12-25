@@ -112,6 +112,7 @@ describe("fork Pi fallback policy", () => {
     [deepseek, nanGlm],
     [nanQwen, deepseekDirect],
     [nanDeepseekPrimary, deepseekDirect],
+    ["openai-codex/gpt-6.3-astra", deepseekDirect],
   ])(
     "allows %s to fall back to %s", async (model, fallbackModel) => {
       const { result, logs } = await runWithSavedSession(model, fallbackModel);
@@ -140,7 +141,8 @@ describe("fork Pi fallback policy", () => {
     [nanQwen, "deepseek/deepseek-v4-pro"],
     [nanQwen, nanGlm],
     [qwen, deepseekDirect],
-    ["openai-codex/gpt-5.4", deepseekDirect],
+    ["openai-codex/gpt-5.4", nanGlm],
+    ["openai-codex/gpt-5.4", "deepseek/deepseek-v4-pro"],
   ])("rejects %s → %s without taking a snapshot or retrying", async (model, fallbackModel) => {
     const { result, logs, sessionId } = await runWithSavedSession(model, fallbackModel);
     expectPrimaryFailure(result, model, sessionId);

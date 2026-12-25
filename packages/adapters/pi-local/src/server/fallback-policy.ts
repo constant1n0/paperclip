@@ -9,7 +9,9 @@ export function isPiFallbackAllowed(
     return fallbackModel === "nan/glm5.3-flash"
       || (fallbackModel === "nan/deepseek-v4-flash" && !primaryModelId.toLowerCase().includes("deepseek"));
   }
-  // NAN primaries may fall back only to DeepSeek V4.1 Flash on the direct DeepSeek API key.
-  if (primaryProvider === "nan") return fallbackModel === "deepseek/deepseek-flash";
+  // NAN and Codex primaries may fall back only to DeepSeek V4.1 Flash on the direct DeepSeek API key.
+  if (primaryProvider === "nan" || primaryProvider === "openai-codex") {
+    return fallbackModel === "deepseek/deepseek-flash";
+  }
   return false;
 }
