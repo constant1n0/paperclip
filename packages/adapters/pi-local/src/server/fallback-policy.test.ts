@@ -39,6 +39,9 @@ const qwen = "qwen-token-plan-individual/qwen3-coder";
 const deepseek = "qwen-token-plan-individual/DeEpSeEk-v4";
 const nanDeepseek = "nan/deepseek-v4-flash";
 const nanGlm = "nan/glm5.3-flash";
+const nanQwen = "nan/qwen4-max";
+const nanDeepseekPrimary = "nan/deepseek-v4-flash";
+const deepseekDirect = "deepseek/deepseek-flash";
 const primaryStdout = JSON.stringify({
   type: "message_end",
   message: { role: "assistant", stopReason: "error", errorMessage: "HTTP 503" },
@@ -103,7 +106,13 @@ describe("fork Pi fallback policy", () => {
   });
   afterAll(async () => { await rm(home, { recursive: true, force: true }); });
 
-  it.each([[qwen, nanDeepseek], [qwen, nanGlm], [deepseek, nanGlm]])(
+  it.each([
+    [qwen, nanDeepseek],
+    [qwen, nanGlm],
+    [deepseek, nanGlm],
+    [nanQwen, deepseekDirect],
+    [nanDeepseekPrimary, deepseekDirect],
+  ])(
     "allows %s to fall back to %s", async (model, fallbackModel) => {
       const { result, logs } = await runWithSavedSession(model, fallbackModel);
       expect(runChildProcess).toHaveBeenCalledTimes(2);
@@ -128,6 +137,10 @@ describe("fork Pi fallback policy", () => {
     [qwen, "nan/deepseek-v4-pro"],
     [qwen, "other/glm5.3-flash"],
     [deepseek, nanDeepseek],
+    [nanQwen, "deepseek/deepseek-v4-pro"],
+    [nanQwen, nanGlm],
+    [qwen, deepseekDirect],
+    ["openai-codex/gpt-5.4", deepseekDirect],
   ])("rejects %s → %s without taking a snapshot or retrying", async (model, fallbackModel) => {
     const { result, logs, sessionId } = await runWithSavedSession(model, fallbackModel);
     expectPrimaryFailure(result, model, sessionId);
